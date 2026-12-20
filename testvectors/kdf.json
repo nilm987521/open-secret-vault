@@ -1,0 +1,22 @@
+[
+  {
+    "account_unlock_key_hex": "104c473fae8faf5276a536b3a72d1e3d7dc7f50367ee28af968f9b09632e34b7",
+    "iterations": 3,
+    "master_password_utf8": "correct horse battery staple",
+    "memory_kib": 64,
+    "name": "small",
+    "parallelism": 1,
+    "salt_hex": "000102030405060708090a0b0c0d0e0f",
+    "secret_key_utf8": "OSV1-TEST-SECRET-KEY"
+  },
+  {
+    "account_unlock_key_hex": "91a1daaea7bfbfbf9294e4671a14a1ab746be9801a344c1b702f046308e74982",
+    "iterations": 3,
+    "master_password_utf8": "密碼-with-unicode",
+    "memory_kib": 65536,
+    "name": "default",
+    "parallelism": 4,
+    "salt_hex": "000102030405060708090a0b0c0d0e0f",
+    "secret_key_utf8": "OSV1-ANOTHER-KEY"
+  }
+]

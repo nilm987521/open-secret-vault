@@ -1,0 +1,17 @@
+# 本地開發用 OpenBao（dev 模式，資料只在記憶體，重啟即清空）。
+# 僅供測試，root token 為固定值，切勿用於正式環境。
+name: osv-dev
+services:
+  openbao:
+    image: ${OPENBAO_IMAGE:-openbao/openbao:2}
+    command: ["server", "-dev", "-dev-root-token-id=root", "-dev-listen-address=0.0.0.0:8200", "-dev-plugin-dir=/plugins"]
+    cap_add: [IPC_LOCK]
+    ports:
+      - "127.0.0.1:${OSV_DEV_PORT:-18200}:8200"
+    volumes:
+      - ./plugins:/plugins:ro
+    healthcheck:
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

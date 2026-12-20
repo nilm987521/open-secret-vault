@@ -1,0 +1,18 @@
+[
+  {
+    "aad_hex": "",
+    "key_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "name": "empty",
+    "nonce_hex": "000102030405060708090a0b0c0d0e0f1011121314151617",
+    "output_hex": "000102030405060708090a0b0c0d0e0f1011121314151617cb73864d1ff2f453066b338192efda8c",
+    "plaintext_hex": ""
+  },
+  {
+    "aad_hex": "7661756c742d312f6974656d2d392f7633",
+    "key_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "name": "item",
+    "nonce_hex": "000102030405060708090a0b0c0d0e0f1011121314151617",
+    "output_hex": "000102030405060708090a0b0c0d0e0f10111213141516176635bf34815d8847c2c961ab9f64ab7f2d21b75279dac19837e64ba1fe",
+    "plaintext_hex": "e7a798e5af8620736563726574"
+  }
+]

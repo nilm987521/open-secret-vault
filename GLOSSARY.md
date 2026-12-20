@@ -1,0 +1,86 @@
+# Open Secret Vault
+
+一個 OpenBao secrets engine 外掛，加上 Rust CLI，提供對齊 1Password 的端到端加密密碼管理。加解密只發生在 CLI 端，OpenBao 只保存密文。
+
+## Language
+
+### 系統組成
+
+**OpenBao**:
+承載外掛的伺服器。凡是指伺服器，一律用這個詞。
+_Avoid_: Vault server, Bao server
+
+**Mount**:
+**OpenBao** 中掛載此 secrets engine 外掛的路徑。
+_Avoid_: Backend, engine instance
+
+**CLI**:
+指令名稱為 `osv` 的 Rust 命令列工具，負責所有加解密並與 **OpenBao** 溝通。
+_Avoid_: Client, agent
+
+### 資料
+
+**Account**:
+一位使用者在 **Mount** 內的加密身分，擁有 **Secret Key**、一組 **Account Key Pair** 與一或多個 **Vault** 的存取權。
+_Avoid_: User, profile
+
+**Vault**:
+由 **Vault Key** 保護的 **Item** 容器，是存取權限與共享的單位。這個詞專指 1Password 式的加密容器，不指 **OpenBao** 伺服器。
+_Avoid_: Collection, folder, bucket
+
+**Item**:
+**Vault** 中一筆加密的紀錄，例如登入帳密或 API 憑證。標題、欄位與 tag 全部在密文內。
+_Avoid_: Entry, secret, record
+
+**Version**:
+**Item** 的一次寫入結果。每次修改都新增一個 **Version**，不覆蓋舊的，供歷史與還原使用。
+_Avoid_: Revision, snapshot
+
+**Envelope**:
+**Item** 或 **Vault** 的密文與其伺服器可見的最小 metadata（ID、所屬 **Vault**、版本號、時間戳、大小）。外掛只認得 **Envelope**，不認得其內容。
+_Avoid_: Blob, ciphertext
+
+**Secret Reference**:
+以 `op://vault/item/field` 形式指向某個 **Item** 欄位的字串，由 **CLI** 在本地解析。
+_Avoid_: Pointer, URI
+
+### 金鑰
+
+**Master Password**:
+使用者記住的密碼，與 **Secret Key** 一起進入 KDF 以產生 **Account Unlock Key**。
+_Avoid_: Passphrase
+
+**Secret Key**:
+註冊時產生、存在裝置上的高熵隨機值，用來防止 **OpenBao** 被攻破後對 **Master Password** 的離線暴力破解。
+_Avoid_: Recovery key, device key
+
+**Item Key**:
+加密單一 **Item** 內容的對稱金鑰，由 **Vault Key** 包裝後與 **Item** 一起存放。
+_Avoid_: Data key
+
+**Recovery Code**:
+註冊時產生、由使用者自行保管的復原憑證，用來在忘記 **Master Password** 或遺失 **Secret Key** 時取回 **Account Key Pair**。復原後 **Secret Key** 會更換。
+_Avoid_: Backup code, reset code
+
+**Emergency Kit**:
+註冊時產生、可列印的檔案，內含 **Secret Key**（與 **Recovery Code**），由使用者自行保管。
+_Avoid_: Backup file
+
+**Account Unlock Key**:
+由 **Master Password** 與 **Secret Key** 經 Argon2id 導出的金鑰，用來解開 **Account Key Pair** 的私鑰。
+
+**Account Key Pair**:
+**Account** 的非對稱金鑰對。公鑰存於 **OpenBao**，私鑰以 **Account Unlock Key** 加密後存放。
+
+**Vault Key**:
+加密某個 **Vault** 內容的對稱金鑰。每位成員各有一份以其 **Account Key Pair** 公鑰包裝的副本，即使目前只有一位成員。
+
+### 存取
+
+**Login**:
+透過 **OpenBao** 的 OIDC auth method（Google SSO）取得 token。只證明你是誰，不提供任何解密能力。
+_Avoid_: Sign in, authenticate
+
+**Unlock**:
+**CLI** 在本地用 **Master Password** 與 **Secret Key** 導出金鑰並解開 **Account Key Pair**。與 **Login** 是兩件獨立的事。
+_Avoid_: Decrypt session, login

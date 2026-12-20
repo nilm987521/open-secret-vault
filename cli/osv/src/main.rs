@@ -1,0 +1,609 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use anyhow::{Context, bail};
+use crypto::kdf::KdfParams;
+use osv::{session, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{self, Api}, config::{self, Config}, keystore::{self, Location}, kit};
+use std::io::{BufRead, IsTerminal};
+use zeroize::Zeroizing;
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Parser)]
+#[command(name = "osv", version, about = "Open Secret Vault")]
+struct Cli {
+    /// OpenBao 位址
+    #[arg(long, env = "OSV_ADDR", global = true)]
+    address: Option<String>,
+    /// secrets engine 的 Mount 路徑
+    #[arg(long, env = "OSV_MOUNT", global = true)]
+    mount: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 註冊 Account：產生 Secret Key 與 Recovery Code，並輸出 Emergency Kit
+    Register {
+        /// Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
+        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        kit_path: PathBuf,
+        /// 從標準輸入讀取 Master Password（單行），不做互動提示
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// 忘記 Master Password 或遺失 Secret Key 時，用 Recovery Code 復原並重新設定
+    Recover {
+        /// 新 Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
+        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        kit_path: PathBuf,
+        /// 從標準輸入讀取：第一行 Recovery Code，第二行新的 Master Password
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// 解鎖：把解開的金鑰交給本地 agent
+    Unlock {
+        /// 從標準輸入讀取 Master Password；本機沒有 Secret Key 時再讀第二行作為 Secret Key
+        #[arg(long)]
+        password_stdin: bool,
+        /// 即使本機已存有 Secret Key 也重新輸入（在別的裝置復原過帳號、Secret Key 已更換時使用）
+        #[arg(long)]
+        ask_secret_key: bool,
+    },
+    /// 顯示設定、Secret Key 與 agent 狀態
+    Status,
+    /// 清除記憶體中的金鑰並停止 agent
+    Lock,
+    /// 讀取 Secret Reference（op://vault/item/field）指向的值
+    Read {
+        reference: String,
+        /// 不在輸出結尾加換行
+        #[arg(short = 'n', long)]
+        no_newline: bool,
+    },
+    /// 執行指令，並把環境變數中的 Secret Reference 換成實際的值
+    Run {
+        /// 額外從檔案載入環境變數（NAME=值，值可為 Secret Reference）
+        #[arg(long = "env-file")]
+        env_files: Vec<PathBuf>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// 從其他密碼管理工具匯入
+    Import {
+        #[command(subcommand)]
+        cmd: ImportCmd,
+    },
+    /// 管理 Vault
+    Vault {
+        #[command(subcommand)]
+        cmd: VaultCmd,
+    },
+    /// 管理 Item
+    Item {
+        #[command(subcommand)]
+        cmd: ItemCmd,
+    },
+    /// 本地 agent
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// 匯入 CSV（認得 1Password、Chrome、Bitwarden 等常見欄名）
+    Csv {
+        file: PathBuf,
+        /// 匯入到哪個 Vault（名稱或 ID）
+        #[arg(long)]
+        vault: String,
+        /// 所有 Item 的類型；省略時依內容判斷（有帳號、密碼、網址或 OTP 為 login，否則 secure-note）
+        #[arg(long = "type")]
+        kind: Option<String>,
+        /// 替每個 Item 加上標籤
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// 指定欄位對應：欄名=title、tag、skip，或 [類型:]欄位名稱
+        #[arg(long = "map")]
+        maps: Vec<String>,
+        /// 只檢查與預覽，不寫入
+        #[arg(long)]
+        dry_run: bool,
+        /// 即使 Vault 中已有標題、帳號、網址都相同的 Item 也照樣匯入
+        #[arg(long)]
+        allow_duplicates: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// 列出 Vault
+    List,
+    /// 建立 Vault
+    Create { name: String },
+}
+
+#[derive(Subcommand)]
+enum ItemCmd {
+    /// 列出 Vault 中的 Item
+    List { vault: String },
+    /// 顯示 Item（機密欄位預設遮蔽）
+    Get {
+        vault: String,
+        item: String,
+        /// 讀取指定的歷史版本
+        #[arg(long)]
+        version: Option<u64>,
+        /// 只輸出這個欄位的值（原始值，供腳本使用）
+        #[arg(long)]
+        field: Option<String>,
+        /// 顯示機密欄位
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// 建立 Item
+    Create {
+        vault: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long = "type", default_value = "login")]
+        kind: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// [類型:]名稱=值；類型為 text、concealed、url、otp。concealed 省略 =值 時以隱藏輸入詢問
+        #[arg(long = "field")]
+        fields: Vec<String>,
+    },
+    /// 修改 Item；有人同時修改時會自動合併不重疊的欄位
+    Edit {
+        vault: String,
+        item: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "type")]
+        kind: Option<String>,
+        /// 指定時取代所有標籤
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// 新增或取代欄位，格式同 create
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        /// 移除欄位
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+    },
+    /// 刪除 Item（歷史版本保留）
+    Delete {
+        vault: String,
+        item: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// 在前景執行 agent（通常由 osv 自動啟動）
+    Run {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        idle_secs: Option<u64>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = Config::load(&config::config_file(), cli.address, cli.mount)?;
+    let socket = agent::default_socket_path();
+
+    match cli.cmd {
+        Cmd::Agent { cmd: AgentCmd::Run { socket: s, idle_secs } } => {
+            server::harden_process();
+            server::run(server::AgentConfig {
+                socket: s.unwrap_or(socket),
+                idle: idle_secs.map(Duration::from_secs).unwrap_or(cfg.agent_idle),
+            })
+        }
+        Cmd::Register { kit_path, password_stdin } => register(&cfg, &kit_path, password_stdin),
+        Cmd::Recover { kit_path, stdin } => recover(&cfg, &socket, &kit_path, stdin),
+        Cmd::Unlock { password_stdin, ask_secret_key } => unlock(&cfg, &socket, password_stdin, ask_secret_key),
+        Cmd::Read { reference, no_newline } => {
+            let r: Reference = reference.parse()?;
+            let s = Session::open(&cfg.address, &cfg.mount, &socket)?;
+            let v = Resolver::new(&s).resolve(&r)?;
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(v.as_bytes())?;
+            if !no_newline {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Cmd::Run { env_files, command } => run_cmd(&cfg, &socket, &env_files, &command),
+        Cmd::Import { cmd: ImportCmd::Csv { file, vault, kind, tags, maps, dry_run, allow_duplicates } } => {
+            import_csv(&cfg, &socket, &file, &vault, kind.as_deref(), &tags, &maps, dry_run, allow_duplicates)
+        }
+        Cmd::Vault { cmd } => vault_cmd(&cfg, &socket, cmd),
+        Cmd::Item { cmd } => item_cmd(&cfg, &socket, cmd),
+        Cmd::Lock => {
+            let c = Client::new(socket);
+            if c.is_running() {
+                c.stop()?;
+                println!("locked");
+            } else {
+                println!("already locked");
+            }
+            Ok(())
+        }
+        Cmd::Status => {
+            println!("address: {}\nmount:   {}", cfg.address, cfg.mount);
+            match keystore::default_store().get(&cfg.profile()) {
+                Ok(Some((_, loc))) => println!("secret key: stored ({loc:?})"),
+                Ok(None) => println!("secret key: not stored"),
+                Err(e) => println!("secret key: error: {e}"),
+            }
+            match Client::new(socket).status() {
+                Ok((n, left)) => println!("agent: running, {n} key(s), locks in {left}s of inactivity"),
+                Err(_) => println!("agent: not running (locked)"),
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 終端機上以隱藏輸入讀取；標準輸入被導向時（管線、測試）改讀一行。
+fn read_secret() -> Result<Zeroizing<String>> {
+    if std::io::stdin().is_terminal() {
+        Ok(Zeroizing::new(rpassword::read_password()?))
+    } else {
+        read_line_stdin()
+    }
+}
+
+fn read_line_stdin() -> Result<Zeroizing<String>> {
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(Zeroizing::new(line.trim_end_matches(['\n', '\r']).to_string()))
+}
+
+fn prompt_password(prompt: &str, from_stdin: bool) -> Result<Zeroizing<String>> {
+    if from_stdin {
+        return read_line_stdin();
+    }
+    eprint!("{prompt}");
+    read_secret()
+}
+
+fn warn_if_file(loc: Location) {
+    if loc == Location::File {
+        eprintln!("warning: no OS keyring available; the Secret Key was saved to a file (mode 0600) instead");
+    }
+}
+
+fn register(cfg: &Config, kit_path: &std::path::Path, password_stdin: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+    if api.get_account()?.is_some() {
+        bail!("this identity already has an Account on {}; use `osv unlock`", cfg.address);
+    }
+
+    let pw = prompt_password("Master Password: ", password_stdin)?;
+    account::check_password(&pw)?;
+    if !password_stdin {
+        let again = prompt_password("Repeat Master Password: ", false)?;
+        if *pw != *again {
+            bail!("passwords do not match");
+        }
+    }
+
+    let reg = account::register(&pw, KdfParams::default())?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let sheet = kit::render(&cfg.address, &cfg.mount, &kit::utc_date(secs), &reg.secret_key, &reg.recovery_code);
+
+    // 先寫 Emergency Kit 再上傳：上傳成功後才失去重來的機會，所以保管用的檔案必須先存在。
+    kit::write(kit_path, &sheet)?;
+    if let Err(e) = api.put_account(&reg.envelope, None) {
+        let _ = std::fs::remove_file(kit_path);
+        return Err(e.context("registration failed; no Account was created"));
+    }
+    let loc = keystore::default_store().set(&cfg.profile(), &reg.secret_key).context("Account created, but the Secret Key could not be stored locally; it is in the Emergency Kit")?;
+
+    println!("Account created on {} ({}/).", cfg.address, cfg.mount);
+    println!("Emergency Kit written to {}", kit_path.display());
+    println!("It holds your Secret Key and Recovery Code. Print it or move it offline, then delete the file.");
+    warn_if_file(loc);
+    Ok(())
+}
+
+fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secret_key: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+    let Some(stored) = api.get_account()? else {
+        bail!("no Account on {}; run `osv register` first", cfg.address);
+    };
+
+    let store = keystore::default_store();
+    let (secret_key, known) = match store.get(&cfg.profile())? {
+        Some((k, _)) if !ask_secret_key => (k, true),
+        _ => (Zeroizing::new(String::new()), false),
+    };
+    let pw = prompt_password("Master Password: ", password_stdin)?;
+    let secret_key = if known {
+        secret_key
+    } else {
+        prompt_password("Secret Key (not stored on this device): ", password_stdin)?
+    };
+
+    let private = account::unlock(&stored.envelope, &pw, secret_key.trim())?;
+
+    if !known {
+        warn_if_file(store.set(&cfg.profile(), secret_key.trim())?);
+    }
+    let client = Client::new(socket.to_path_buf());
+    client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
+    client.set("account.private-key", &*Zeroizing::new(private.to_bytes()))?;
+    println!("unlocked");
+    Ok(())
+}
+
+fn vault_cmd(cfg: &Config, socket: &std::path::Path, cmd: VaultCmd) -> Result<()> {
+    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    match cmd {
+        VaultCmd::List => {
+            for v in s.vaults()? {
+                println!("{}  {}", v.id, v.meta.name);
+            }
+        }
+        VaultCmd::Create { name } => println!("{}", s.create_vault(&name)?),
+    }
+    Ok(())
+}
+
+/// 解析 `[類型:]名稱[=值]`。沒有 `=值` 時只允許 concealed，並以隱藏輸入詢問。
+fn parse_field(spec: &str) -> Result<Field> {
+    let (head, value) = match spec.split_once('=') {
+        Some((h, v)) => (h, Some(v.to_string())),
+        None => (spec, None),
+    };
+    let (kind, label) = match head.split_once(':') {
+        Some((k, l)) if matches!(k, "text" | "concealed" | "url" | "otp") => (k.parse::<FieldType>()?, l),
+        _ => (FieldType::Text, head),
+    };
+    let value = match value {
+        Some(v) => {
+            if kind == FieldType::Concealed {
+                eprintln!("warning: a secret given on the command line ends up in your shell history; omit `=value` to be prompted instead");
+            }
+            v
+        }
+        None if kind == FieldType::Concealed => {
+            eprint!("{label}: ");
+            read_secret()?.to_string()
+        }
+        None => bail!("field {spec:?} needs a value (label=value); only concealed fields can be prompted"),
+    };
+    Ok(Field { label: label.to_string(), kind, value, section: None })
+}
+
+fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> {
+    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    match cmd {
+        ItemCmd::List { vault } => {
+            let v = s.resolve_vault(&vault)?;
+            for i in s.items(&v)? {
+                println!("{}  v{:<3} {:<15} {}", i.id, i.version, i.item.kind, i.item.title);
+            }
+        }
+        ItemCmd::Get { vault, item, version, field, reveal } => {
+            let v = s.resolve_vault(&vault)?;
+            let info = match version {
+                None => s.resolve_item(&v, &item)?,
+                Some(n) => {
+                    let id = s.resolve_item(&v, &item).map(|i| i.id).or_else(|e| if osv::vault::is_id(&item) { Ok(item.clone()) } else { Err(e) })?;
+                    s.item_version(&v, &id, n)?.with_context(|| format!("version {n} not found or was a deletion"))?
+                }
+            };
+            if let Some(label) = field {
+                let f = info.item.field(&label).with_context(|| format!("no field {label:?}"))?;
+                println!("{}", f.value);
+            } else {
+                println!("{}  ({})", info.item.title, info.item.kind);
+                println!("id: {}  version: {}", info.id, info.version);
+                if !info.item.tags.is_empty() {
+                    println!("tags: {}", info.item.tags.join(", "));
+                }
+                for f in &info.item.fields {
+                    let shown = if f.kind == FieldType::Concealed && !reveal { "********".to_string() } else { f.value.clone() };
+                    println!("  {}: {}", f.label, shown);
+                }
+            }
+        }
+        ItemCmd::Create { vault, title, kind, tags, fields } => {
+            let v = s.resolve_vault(&vault)?;
+            let mut it = Item::new(&title, &kind)?;
+            it.tags = tags;
+            for spec in &fields {
+                it.set_field(parse_field(spec)?);
+            }
+            println!("{}", s.create_item(&v, &it)?);
+        }
+        ItemCmd::Edit { vault, item, title, kind, tags, fields, remove } => {
+            let v = s.resolve_vault(&vault)?;
+            let base = s.resolve_item(&v, &item)?;
+            let mut it = base.item.clone();
+            if let Some(t) = title { it.title = t.trim().to_string(); }
+            if let Some(k) = kind { it.kind = k; }
+            if !tags.is_empty() { it.tags = tags; }
+            for spec in &fields {
+                it.set_field(parse_field(spec)?);
+            }
+            for label in &remove {
+                if !it.remove_field(label) {
+                    bail!("no field {label:?} to remove");
+                }
+            }
+            it.validate()?;
+            if it == base.item {
+                println!("nothing to change");
+                return Ok(());
+            }
+            let n = s.update_item(&v, &base.id, &base, it)?;
+            println!("saved (version {n})");
+        }
+        ItemCmd::Delete { vault, item, yes } => {
+            if !yes {
+                bail!("refusing to delete without --yes");
+            }
+            let v = s.resolve_vault(&vault)?;
+            let info = s.resolve_item(&v, &item)?;
+            s.delete_item(&v, &info)?;
+            println!("deleted (history is kept on the server as encrypted versions)");
+        }
+    }
+    Ok(())
+}
+
+/// 解析環境中的 Secret Reference 後以 exec 取代本行程，讓訊號與結束碼完全交給子行程。
+fn run_cmd(cfg: &Config, socket: &std::path::Path, env_files: &[PathBuf], command: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    // 環境檔的變數會覆蓋繼承的環境；全部值都會設進子行程，其中的 Secret Reference 另外解析。
+    let mut vars: Vec<(String, String)> = vec![];
+    let mut from_file: Vec<(String, String)> = vec![];
+    for path in env_files {
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        from_file.extend(reference::parse_env_file(&text).with_context(|| path.display().to_string())?);
+    }
+    for (k, v) in std::env::vars_os() {
+        if let (Some(k), Some(v)) = (k.to_str(), v.to_str())
+            && reference::is_reference(v)
+            && !from_file.iter().any(|(n, _)| n == k)
+        {
+            vars.push((k.to_string(), v.to_string()));
+        }
+    }
+    vars.extend(from_file);
+
+    let mut cmd = std::process::Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    // 子行程不需要、也不該拿到 OpenBao 的 token。
+    cmd.env_remove("OSV_TOKEN").env_remove("BAO_TOKEN");
+
+    let needs_secrets = vars.iter().any(|(_, v)| reference::is_reference(v));
+    let session = if needs_secrets { Some(Session::open(&cfg.address, &cfg.mount, socket)?) } else { None };
+    let mut resolver = session.as_ref().map(Resolver::new);
+    for (name, value) in &vars {
+        if reference::is_reference(value) {
+            let r: Reference = value.parse().with_context(|| format!("{name}: invalid secret reference"))?;
+            let secret = resolver.as_mut().unwrap().resolve(&r).with_context(|| format!("{name}: cannot resolve {value}"))?;
+            cmd.env(name, &*secret);
+        } else {
+            cmd.env(name, value);
+        }
+    }
+    // 任何一個失敗都會在這之前就中止，不會執行指令。
+    let err = cmd.exec();
+    bail!("cannot run {:?}: {err}", command[0])
+}
+
+fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, from_stdin: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+    let Some(stored) = api.get_account()? else {
+        bail!("no Account on {}; run `osv register` first", cfg.address);
+    };
+
+    let code = prompt_password("Recovery Code: ", from_stdin)?;
+    // 先在本地驗證 Recovery Code；錯誤時不會對伺服器做任何寫入。
+    let private = account::unlock_with_recovery(&stored.envelope, code.trim())?;
+
+    let pw = prompt_password("New Master Password: ", from_stdin)?;
+    account::check_password(&pw)?;
+    if !from_stdin {
+        let again = prompt_password("Repeat New Master Password: ", false)?;
+        if *pw != *again {
+            bail!("passwords do not match");
+        }
+    }
+
+    let reg = account::rekey(&private, &pw, KdfParams::default())?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let sheet = kit::render(&cfg.address, &cfg.mount, &kit::utc_date(secs), &reg.secret_key, &reg.recovery_code);
+
+    // 與註冊相同：新的 Secret Key 與 Recovery Code 必須在伺服器接受變更之前就已寫入 Emergency Kit。
+    kit::write(kit_path, &sheet)?;
+    if let Err(e) = api.put_account(&reg.envelope, Some(stored.version)) {
+        let _ = std::fs::remove_file(kit_path);
+        return Err(e.context("recovery failed; nothing was changed"));
+    }
+    let loc = keystore::default_store()
+        .set(&cfg.profile(), &reg.secret_key)
+        .context("Account recovered, but the new Secret Key could not be stored locally; it is in the new Emergency Kit")?;
+
+    let client = Client::new(socket.to_path_buf());
+    client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
+    client.set(session::AGENT_KEY, &*Zeroizing::new(private.to_bytes()))?;
+
+    println!("Account recovered. Your Master Password, Secret Key and Recovery Code were all replaced; the old ones no longer work.");
+    println!("New Emergency Kit written to {}", kit_path.display());
+    println!("Print it or move it offline, then delete the file. Update the Secret Key on your other devices.");
+    warn_if_file(loc);
+    println!("unlocked");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_csv(cfg: &Config, socket: &std::path::Path, file: &std::path::Path, vault: &str, kind: Option<&str>, tags: &[String], maps: &[String], dry_run: bool, allow_duplicates: bool) -> Result<()> {
+    use osv::import;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut overrides = vec![];
+    for m in maps {
+        let (col, target) = m.split_once('=').with_context(|| format!("--map {m:?}: expected COLUMN=TARGET"))?;
+        overrides.push((col.to_string(), import::parse_target(target)?));
+    }
+    let meta = std::fs::metadata(file).with_context(|| format!("cannot read {}", file.display()))?;
+    if meta.len() > import::MAX_BYTES as u64 {
+        bail!("file is larger than {} MiB", import::MAX_BYTES >> 20);
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        eprintln!("warning: {} is readable by other users; it contains your passwords in plain text", file.display());
+    }
+    let data = std::fs::read(file)?;
+    // 全部先在本地解析與驗證，任何一列有問題都不會寫入任何東西。
+    let parsed = import::parse(&data, &overrides, tags, kind).with_context(|| format!("{}", file.display()))?;
+    drop(data);
+
+    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    let v = s.resolve_vault(vault)?;
+    let existing: std::collections::HashSet<_> = if allow_duplicates { Default::default() } else { s.items(&v)?.iter().map(|i| import::dup_key(&i.item)).collect() };
+    let (todo, dups): (Vec<_>, Vec<_>) = parsed.rows.iter().partition(|r| !existing.contains(&import::dup_key(&r.item)));
+
+    if !parsed.skipped_columns.is_empty() {
+        println!("skipped columns (no matching field; use --map to import them): {}", parsed.skipped_columns.join(", "));
+    }
+    println!("{} item(s) to import, {} duplicate(s) skipped, {} blank row(s) ignored", todo.len(), dups.len(), parsed.blank_rows);
+    if dry_run {
+        for r in todo.iter().take(10) {
+            println!("  line {:<5} {:<15} {}", r.line, r.item.kind, r.item.title);
+        }
+        if todo.len() > 10 {
+            println!("  ... and {} more", todo.len() - 10);
+        }
+        println!("dry run: nothing was written");
+        return Ok(());
+    }
+
+    let mut done = 0;
+    for r in &todo {
+        if let Err(e) = s.create_item(&v, &r.item) {
+            bail!("stopped at line {} after importing {done} of {} item(s): {e:#}\nRun the same command again to continue; items already imported are skipped.", r.line, todo.len());
+        }
+        done += 1;
+        if done % 50 == 0 {
+            eprintln!("  {done}/{}", todo.len());
+        }
+    }
+    println!("imported {done} item(s) into {:?}", v.meta.name);
+    println!("{} still holds your passwords in plain text; delete it securely once you have checked the import.", file.display());
+    Ok(())
+}

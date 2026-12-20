@@ -1,0 +1,11 @@
+# 建置產物
+target/
+dev/plugins/
+
+# 切勿提交的機密：Emergency Kit、匯出或匯入用的明文檔、本機設定
+osv-emergency-kit*.txt
+*emergency-kit*.txt
+*.csv
+.env
+.env.*
+.claude/settings.local.json

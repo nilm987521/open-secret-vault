@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# 端對端測試：啟動 dev 環境、以真實的 osv 與外掛走完註冊、Vault、Item 與並行修改。
+# 需要 docker、curl、python3，並已執行 `cargo build --manifest-path ../cli/Cargo.toml`。
+# 會暫時寫入作業系統的 keyring（service 為 open-secret-vault），結束時清除。
+set -euo pipefail
+cd "$(dirname "$0")"
+ROOT=$(cd .. && pwd)
+B="$ROOT/cli/target/debug/osv"
+PORT="${OSV_DEV_PORT:-18200}"
+A="http://127.0.0.1:$PORT/v1"
+W=$(mktemp -d)
+fail() { echo "FAIL: $*" >&2; exit 1; }
+cleanup() {
+  OSV_DATA_DIR=$W/data XDG_RUNTIME_DIR=$W/run "$B" lock >/dev/null 2>&1 || true
+  command -v secret-tool >/dev/null && secret-tool clear service open-secret-vault 2>/dev/null || true
+  ./down.sh >/dev/null 2>&1 || true
+  rm -rf "$W"
+}
+trap cleanup EXIT
+
+mkdir -p "$W/run" "$W/data" "$W/cfg"; chmod 700 "$W/run"
+export XDG_RUNTIME_DIR="$W/run" OSV_DATA_DIR="$W/data" OSV_CONFIG_DIR="$W/cfg" OSV_ADDR="http://127.0.0.1:$PORT"
+
+./down.sh >/dev/null 2>&1 || true   # 一定從乾淨的環境開始
+./up.sh >/dev/null
+H="X-Vault-Token: root"
+curl -sf -H "$H" -X PUT "$A/auth/userpass/users/alice" -d '{"password":"pw","token_policies":"osv"}' >/dev/null
+curl -sf -H "$H" -X PUT "$A/sys/policies/acl/osv" -d '{"policy":"path \"osv/*\" {capabilities=[\"create\",\"read\",\"update\",\"delete\",\"list\"]}"}' >/dev/null
+OSV_TOKEN=$(curl -sf -X POST "$A/auth/userpass/login/alice" -d '{"password":"pw"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['auth']['client_token'])")
+export OSV_TOKEN
+PW="e2e test master password"
+
+echo "register / unlock"
+echo "$PW" | $B register --password-stdin --kit-path "$W/kit.txt" >/dev/null
+echo "$PW" | $B unlock --password-stdin >/dev/null
+$B vault create Personal >/dev/null
+$B vault create Personal 2>/dev/null && fail "duplicate vault name accepted"
+
+echo "item basics"
+ID=$(printf 'pw0\n' | $B item create personal --title Race --field username=u --field site=s --field concealed:password 2>/dev/null)
+$B item get personal "$ID" | grep -q '\*\*\*\*' || fail "concealed field not masked"
+[ "$($B item get personal "$ID" --field username)" = u ] || fail "field read"
+
+echo "concurrent edit, different fields: merged"
+( { sleep 2; echo A-password; } | $B item edit personal "$ID" --field concealed:password >"$W/a.txt" 2>&1 & )
+sleep 0.7
+$B item edit personal "$ID" --field site=B-site >/dev/null
+sleep 2.5
+OUT=$($B item get personal "$ID" --reveal)
+echo "$OUT" | grep -q 'site: B-site' || fail "B's change lost"
+echo "$OUT" | grep -q 'password: A-password' || fail "A's change lost"
+
+echo "concurrent edit, same field: refused"
+( { sleep 2; echo A-again; } | $B item edit personal "$ID" --field concealed:password >"$W/b.txt" 2>&1 & )
+sleep 0.7
+$B item edit personal "$ID" --field concealed:password=B-wins >/dev/null 2>&1
+sleep 2.5
+grep -q 'conflict' "$W/b.txt" || fail "no conflict reported: $(cat "$W/b.txt")"
+$B item get personal "$ID" --reveal | grep -q 'password: B-wins' || fail "B's change was overwritten"
+
+echo "read and run"
+printf 'Sup3r-s3cret\n' | $B item create personal --title "DB Prod" --field username=dbuser --field concealed:password >/dev/null 2>&1
+[ "$($B read 'op://Personal/DB%20Prod/username')" = dbuser ] || fail "read by name with encoding"
+[ "$($B read 'op://personal/db prod/password' 2>/dev/null || $B read 'op://personal/DB%20prod/password')" = Sup3r-s3cret ] || fail "read case-insensitive"
+[ "$($B read -n 'op://Personal/DB%20Prod/username' | wc -c)" = 6 ] || fail "--no-newline"
+# 先存進變數再比對：grep -q 提早結束會讓寫入端收到 SIGPIPE，在 pipefail 下被誤判為失敗。
+MSG=$($B read 'op://Personal/DB%20Prod/nope' 2>&1 || true)
+[[ "$MSG" == *'available: username, password'* ]] || fail "missing field message: $MSG"
+[[ "$MSG" != *Sup3r* ]] || fail "secret leaked in error"
+$B read 'op://Nope/x/y' >/dev/null 2>&1 && fail "unknown vault accepted"
+OUT=$(DB_PASS='op://Personal/DB%20Prod/password' DB_USER='op://Personal/DB%20Prod/username' PLAIN=x $B run -- sh -c 'echo "$DB_USER:$DB_PASS:$PLAIN"')
+[ "$OUT" = "dbuser:Sup3r-s3cret:x" ] || fail "run substitution: $OUT"
+[ "$($B run -- sh -c 'echo ${OSV_TOKEN:-unset}-${BAO_TOKEN:-unset}')" = "unset-unset" ] || fail "token leaked to child"
+printf '# c\nFROM_FILE="op://Personal/DB%%20Prod/username"\nLIT=hello world\n' > "$W/.env"
+[ "$($B run --env-file "$W/.env" -- sh -c 'echo "$FROM_FILE/$LIT"')" = "dbuser/hello world" ] || fail "env-file"
+set +e; $B run -- sh -c 'exit 7'; [ $? = 7 ] || fail "exit code not passed through"; set -e
+rm -f "$W/ran"; X='op://Personal/DB%20Prod/nope' $B run -- touch "$W/ran" >/dev/null 2>&1 && fail "ran with bad reference"
+[ ! -e "$W/ran" ] || fail "command executed despite unresolved reference"
+$B lock >/dev/null
+X='op://Personal/DB%20Prod/username' $B run -- touch "$W/ran" >/dev/null 2>&1 && fail "ran while locked"
+[ ! -e "$W/ran" ] || fail "command executed while locked"
+$B run -- touch "$W/ran" || fail "run without references must work while locked"
+echo "$PW" | $B unlock --password-stdin >/dev/null
+
+echo "recovery"
+OLD_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit.txt"); OLD_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/kit.txt")
+NEW_PW="brand new master password"
+BAD_RC="OSVR1-AAAAAA-AAAAAA-AAAAAA-AAAAAA-AA"
+printf '%s\n%s\n' "$BAD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit-bad.txt" >/dev/null 2>&1 && fail "recovery accepted a wrong code"
+[ ! -e "$W/kit-bad.txt" ] || fail "kit written for a failed recovery"
+$B lock >/dev/null; echo "$PW" | $B unlock --password-stdin >/dev/null || fail "failed recovery changed the account"
+$B lock >/dev/null
+printf '%s\n%s\n' "$OLD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit2.txt" >/dev/null || fail "recovery failed"
+[ "$(stat -c %a "$W/kit2.txt")" = 600 ] || fail "new kit not private"
+NEW_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit2.txt"); NEW_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/kit2.txt")
+[ "$NEW_SK" != "$OLD_SK" ] && [ "$NEW_RC" != "$OLD_RC" ] || fail "Secret Key or Recovery Code not rotated"
+[ "$($B read 'op://Personal/DB%20Prod/username')" = dbuser ] || fail "vault unreadable after recovery (agent was unlocked by recover)"
+$B lock >/dev/null
+echo "$PW" | $B unlock --password-stdin >/dev/null 2>&1 && fail "old password still works"
+secret-tool clear service open-secret-vault
+printf '%s\n%s\n' "$PW" "$OLD_SK" | $B unlock --password-stdin >/dev/null 2>&1 && fail "old password + old Secret Key still work"
+printf '%s\n%s\n' "$NEW_PW" "$OLD_SK" | $B unlock --password-stdin >/dev/null 2>&1 && fail "new password + old Secret Key works"
+printf '%s\n%s\n' "$NEW_PW" "$NEW_SK" | $B unlock --password-stdin >/dev/null || fail "new credentials do not unlock"
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "vault content unreadable with new credentials"
+$B lock >/dev/null
+printf '%s\n%s\n' "$OLD_RC" "another new password" | $B recover --stdin --kit-path "$W/kit3.txt" >/dev/null 2>&1 && fail "old Recovery Code still works"
+PW="$NEW_PW"; echo "$PW" | $B unlock --password-stdin >/dev/null
+# 另一台裝置存的是舊的 Secret Key：一般 unlock 失敗，--ask-secret-key 改輸入新的後成功並覆蓋舊值
+$B lock >/dev/null
+secret-tool clear service open-secret-vault
+printf '%s\n' "$OLD_SK" | secret-tool store --label=stale service open-secret-vault 2>/dev/null || true
+echo "$PW" | $B unlock --password-stdin >/dev/null 2>&1 && fail "unlock with a stale stored Secret Key succeeded"
+printf '%s\n%s\n' "$PW" "$NEW_SK" | $B unlock --password-stdin --ask-secret-key >/dev/null || fail "--ask-secret-key did not unlock"
+$B lock >/dev/null; echo "$PW" | $B unlock --password-stdin >/dev/null || fail "new Secret Key was not stored"
+
+echo "history and delete"
+$B item get personal "$ID" --version 1 --reveal | grep -q 'password: pw0' || fail "history"
+$B item delete personal "$ID" --yes >/dev/null
+# 只有 Race 被刪除，剩下 DB Prod
+LIST=$($B item list personal)
+[ "$(echo "$LIST" | wc -l)" = 1 ] && [[ "$LIST" == *"DB Prod"* ]] || fail "deleted item still listed: $LIST"
+echo "csv import"
+cat > "$W/in.csv" <<'CSV'
+name,url,username,password,notes,favorite
+GitHub,https://github.com,alice,csv-pw-1,"line one
+line two",1
+Router,,admin,csv-pw-2,,0
+Wi-Fi note,,,,just a note,0
+CSV
+chmod 600 "$W/in.csv"
+BEFORE=$($B item list personal | wc -l)
+OUT=$($B import csv "$W/in.csv" --vault personal --dry-run)
+[[ "$OUT" == *"3 item(s) to import"* && "$OUT" == *"skipped columns"*favorite* ]] || fail "dry run summary: $OUT"
+[ "$($B item list personal | wc -l)" = "$BEFORE" ] || fail "dry run wrote data"
+printf 'name,password\nok,1\nragged\n' > "$W/bad.csv"
+$B import csv "$W/bad.csv" --vault personal >/dev/null 2>&1 && fail "malformed CSV accepted"
+[ "$($B item list personal | wc -l)" = "$BEFORE" ] || fail "malformed CSV wrote data"
+$B import csv "$W/in.csv" --vault personal --tag imported >/dev/null || fail "import failed"
+[ "$($B item list personal | wc -l)" = "$((BEFORE + 3))" ] || fail "wrong number of imported items"
+[ "$($B read 'op://Personal/GitHub/password')" = csv-pw-1 ] || fail "imported password"
+[ "$($B read 'op://Personal/GitHub/notes')" = $'line one\nline two' ] || fail "multiline note"
+$B item get personal "Wi-Fi note" | grep -q 'secure-note' || fail "note-only row should be a secure-note"
+$B item get personal Router | grep -q 'tags: imported' || fail "tag missing"
+OUT=$($B import csv "$W/in.csv" --vault personal)
+[[ "$OUT" == *"0 item(s) to import, 3 duplicate(s) skipped"* ]] || fail "re-import not idempotent: $OUT"
+[ "$($B item list personal | wc -l)" = "$((BEFORE + 3))" ] || fail "re-import created duplicates"
+
+echo "OK"
