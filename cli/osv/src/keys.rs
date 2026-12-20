@@ -62,7 +62,7 @@ impl AccountKeys {
         if self.history.len() >= MAX_HISTORY {
             bail!("this account has been rotated {MAX_HISTORY} times; further rotation is refused");
         }
-        let copy = |k: &PrivateKey| PrivateKey::from_bytes(&k.to_bytes());
+        let copy = |k: &PrivateKey| PrivateKey::from_bytes(&k.to_bytes()[..]);
         let mut history = vec![PastKey { verifying: self.verifying_key(), legacy_encryption: Some(copy(&self.encryption)?) }];
         for h in &self.history {
             history.push(PastKey { verifying: h.verifying.clone(), legacy_encryption: h.legacy_encryption.as_ref().map(copy).transpose()? });
@@ -74,14 +74,14 @@ impl AccountKeys {
     /// 搬移完成：捨棄舊的加密私鑰，只留歷史簽章公鑰。
     pub fn without_legacy(&self) -> Result<Self> {
         let history = self.history.iter().map(|h| PastKey { verifying: h.verifying.clone(), legacy_encryption: None }).collect();
-        Ok(Self { encryption: PrivateKey::from_bytes(&self.encryption.to_bytes())?, signing: SigningKey::from_seed(self.signing.seed())?, history })
+        Ok(Self { encryption: PrivateKey::from_bytes(&self.encryption.to_bytes()[..])?, signing: SigningKey::from_seed(self.signing.seed())?, history })
     }
 
     /// `x25519 私鑰(32) || ed25519 種子(32) || n:u8 || n × (舊簽章公鑰(32) || has_legacy:u8 || [舊 x25519 私鑰(32)])`。
     /// 沒有歷史時就是 64 bytes（與輪替功能出現之前相同）。
     pub fn to_bundle(&self) -> Zeroizing<Vec<u8>> {
         let mut b = Zeroizing::new(Vec::with_capacity(BUNDLE_LEN + 1 + self.history.len() * 65));
-        b.extend_from_slice(&self.encryption.to_bytes());
+        b.extend_from_slice(&self.encryption.to_bytes()[..]);
         b.extend_from_slice(self.signing.seed());
         if !self.history.is_empty() {
             b.push(self.history.len() as u8);
@@ -90,7 +90,7 @@ impl AccountKeys {
                 match &h.legacy_encryption {
                     Some(k) => {
                         b.push(1);
-                        b.extend_from_slice(&k.to_bytes());
+                        b.extend_from_slice(&k.to_bytes()[..]);
                     }
                     None => b.push(0),
                 }
@@ -149,7 +149,7 @@ mod tests {
         // 兩把金鑰互相獨立：簽章金鑰不是從加密金鑰推導的
         let other = AccountKeys::generate().unwrap();
         assert_ne!(k.signing.seed(), other.signing.seed());
-        assert_ne!(k.signing.seed(), &k.encryption.to_bytes());
+        assert_ne!(k.signing.seed(), &*k.encryption.to_bytes());
         assert!(AccountKeys::from_bundle(&[0u8; 32]).is_err(), "a bare 32-byte key is the old format");
         assert!(AccountKeys::from_bundle(&[0u8; 65]).is_err());
     }

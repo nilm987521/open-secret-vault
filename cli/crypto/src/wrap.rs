@@ -23,8 +23,9 @@ pub fn generate_keypair() -> (PrivateKey, PublicKey) {
 }
 
 impl PrivateKey {
-    pub fn to_bytes(&self) -> [u8; 32] {
-        self.0.to_bytes().into()
+    /// 私鑰的位元組；呼叫端拿到的副本離開作用域時會被清除。
+    pub fn to_bytes(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.0.to_bytes().into())
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, Error> {
         <Kem as hpke::Kem>::PrivateKey::from_bytes(b)

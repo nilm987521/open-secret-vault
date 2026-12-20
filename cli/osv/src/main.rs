@@ -253,12 +253,13 @@ fn main() -> Result<()> {
     if !matches!(cli.cmd, Cmd::Agent { .. }) {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
+    // 金鑰與密碼會出現在這個行程的記憶體中：不允許 core dump，也不允許同使用者的行程 ptrace 它。
+    server::harden_process();
     let cfg = Config::load(&config::config_file(), cli.address, cli.mount)?;
     let socket = agent::default_socket_path();
 
     match cli.cmd {
         Cmd::Agent { cmd: AgentCmd::Run { socket: s, idle_secs } } => {
-            server::harden_process();
             server::run(server::AgentConfig {
                 socket: s.unwrap_or(socket),
                 idle: idle_secs.map(Duration::from_secs).unwrap_or(cfg.agent_idle),
@@ -284,7 +285,7 @@ fn main() -> Result<()> {
             let v = Resolver::new(&s).resolve(&r)?;
             use std::io::Write;
             let mut out = std::io::stdout().lock();
-            out.write_all(v.as_bytes())?;
+            out.write_all(osv::term::value(&v).as_bytes())?;
             if !no_newline {
                 out.write_all(b"\n")?;
             }
@@ -303,7 +304,7 @@ fn main() -> Result<()> {
             };
             for v in &vaults {
                 let (items, versions) = s.verify_vault(v)?;
-                println!("{}  {}: {items} item(s), {versions} version(s), all signatures and hash chains valid", v.id, v.meta.name);
+                println!("{}  {}: {items} item(s), {versions} version(s), all signatures and hash chains valid", v.id, osv::term::safe(&v.meta.name));
             }
             Ok(())
         }
@@ -607,6 +608,10 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
         prompt_password("Secret Key (not stored on this device): ", password_stdin)?
     };
 
+    let e = &stored.envelope;
+    if (e.kdf_memory_kib, e.kdf_iterations, e.kdf_parallelism) != (64 * 1024, 3, 4) {
+        eprintln!("note: this account uses non-default key-derivation settings ({} MiB, {} iterations, {} lanes); unlocking may take a moment", e.kdf_memory_kib / 1024, e.kdf_iterations, e.kdf_parallelism);
+    }
     let keys = account::unlock(&stored.envelope, stored.version, &pw, secret_key.trim())?;
     remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
 
@@ -625,7 +630,7 @@ fn vault_cmd(cfg: &Config, socket: &std::path::Path, cmd: VaultCmd) -> Result<()
     match cmd {
         VaultCmd::List => {
             for v in s.vaults()? {
-                println!("{}  {}", v.id, v.meta.name);
+                println!("{}  {}", v.id, osv::term::safe(&v.meta.name));
             }
         }
         VaultCmd::Create { name } => println!("{}", s.create_vault(&name)?),
@@ -665,7 +670,7 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
         ItemCmd::List { vault } => {
             let v = s.resolve_vault(&vault)?;
             for i in s.items(&v)? {
-                println!("{}  v{:<3} {:<15} {}", i.id, i.version, i.item.kind, i.item.title);
+                println!("{}  v{:<3} {:<15} {}", i.id, i.version, osv::term::safe(&i.item.kind), osv::term::safe(&i.item.title));
             }
         }
         ItemCmd::Get { vault, item, version, field, reveal } => {
@@ -679,18 +684,18 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
             };
             if let Some(label) = field {
                 let f = info.item.field(&label).with_context(|| format!("no field {label:?}"))?;
-                println!("{}", f.value);
+                println!("{}", osv::term::value(&f.value));
             } else {
-                println!("{}  ({})", info.item.title, info.item.kind);
+                println!("{}  ({})", osv::term::safe(&info.item.title), osv::term::safe(&info.item.kind));
                 println!("id: {}  version: {}", info.id, info.version);
                 if !info.item.tags.is_empty() {
-                    println!("tags: {}", info.item.tags.join(", "));
+                    println!("tags: {}", osv::term::safe(&info.item.tags.join(", ")));
                 }
                 for f in &info.item.fields {
                     // otpauth:// 內含長期有效的 2FA 種子，與密碼一樣要遮蔽。
                     let secret = matches!(f.kind, FieldType::Concealed | FieldType::Otp);
                     let shown = if secret && !reveal { "********".to_string() } else { f.value.clone() };
-                    println!("  {}: {}", f.label, shown);
+                    println!("  {}: {}", osv::term::safe(&f.label), osv::term::safe(&shown));
                 }
             }
         }

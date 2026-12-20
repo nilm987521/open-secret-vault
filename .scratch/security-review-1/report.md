@@ -28,14 +28,14 @@
 | F8 | Medium | fixed | Kit 把 Recovery Code 與 Secret Key 放同一張紙；Recovery Code 單獨就能解開私鑰；Kit 還建議寫下 Master Password | `cli/osv/src/kit.rs`、`cli/crypto/src/codes.rs` | 否 |
 | F9 | Medium | fixed | `item get` 不遮蔽 `otp` 欄位 | `main.rs`（item get） | 是 |
 | F10 | Medium | fixed | Master Password 沒做 Unicode 正規化，換輸入法或平台可能解不開 | `cli/osv/src/account.rs` | 否 |
-| F11 | Low | open | Vault、Item、版本數與總量沒有上限；OIDC role 不限網域時任何 Google 帳號都能消耗儲存；`LIST items` 有 N+1 讀取 | plugin 全部寫入路徑 | 否 |
-| F12 | Low | open | OIDC 本機 listener：任何本機請求帶 `?` 就會讓登入中止；只綁 IPv4 但 redirect 用 `localhost`；一次只處理一個連線 | `cli/osv/src/oidc.rs` | 否 |
-| F13 | Low | open | 伺服器可控的字串（Vault 名稱、tags、備註、網址、`error` 參數）直接印出，可注入 ANSI 逃逸序列 | `oidc.rs`、`main.rs` | 否 |
-| F14 | Low | open | agent 沒有 `mlock`，私鑰與 token 在多處留有未清除的副本 | `agent/*`、`token.rs` | 否 |
-| F15 | Low | open | agent 把原始私鑰交給任何同 uid 行程，`PR_SET_DUMPABLE=0` 對同使用者的惡意軟體無效 | `agent/server.rs`、`session.rs` | 否 |
-| F16 | Low | open | KDF 參數上限過大（1 GiB 乘 100 次），惡意伺服器可讓 `unlock` 長時間耗資源 | `account.rs`、`path_accounts.go` | 否 |
-| F17 | Low | open | 只信任內建的 webpki 根憑證，無法使用系統 CA 或企業私有 CA | `ureq` 設定 | 否 |
-| F18 | Low | open | 沒有 keyring 時 Secret Key 以明文檔案存在磁碟，不算真正的第二因子 | `cli/osv/src/keystore.rs` | 否 |
+| F11 | Low | fixed | Vault、Item、版本數與總量沒有上限；OIDC role 不限網域時任何 Google 帳號都能消耗儲存；`LIST items` 有 N+1 讀取 | plugin 全部寫入路徑 | 否 |
+| F12 | Low | fixed | OIDC 本機 listener：任何本機請求帶 `?` 就會讓登入中止；只綁 IPv4 但 redirect 用 `localhost`；一次只處理一個連線 | `cli/osv/src/oidc.rs` | 否 |
+| F13 | Low | fixed | 伺服器可控的字串（Vault 名稱、tags、備註、網址、`error` 參數）直接印出，可注入 ANSI 逃逸序列 | `oidc.rs`、`main.rs` | 否 |
+| F14 | Low | fixed | agent 沒有 `mlock`，私鑰與 token 在多處留有未清除的副本 | `agent/*`、`token.rs` | 否 |
+| F15 | Low | accepted | agent 把原始私鑰交給任何同 uid 行程，`PR_SET_DUMPABLE=0` 對同使用者的惡意軟體無效 | `agent/server.rs`、`session.rs` | 否 |
+| F16 | Low | fixed | KDF 參數上限過大（1 GiB 乘 100 次），惡意伺服器可讓 `unlock` 長時間耗資源 | `account.rs`、`path_accounts.go` | 否 |
+| F17 | Low | fixed | 只信任內建的 webpki 根憑證，無法使用系統 CA 或企業私有 CA | `ureq` 設定 | 否 |
+| F18 | Low | documented | 沒有 keyring 時 Secret Key 以明文檔案存在磁碟，不算真正的第二因子 | `cli/osv/src/keystore.rs` | 否 |
 | F19 | Low | fixed | `e2e.sh` 與 `e2e-oidc.sh` 會 `secret-tool clear` 整個 service，會清掉真實的 Secret Key（建議最先修） | `dev/e2e.sh`、`dev/e2e-oidc.sh` | 是 |
 
 ### 各項說明與建議修法
@@ -161,3 +161,14 @@ F1 至 F3、F8、F10 與金鑰輪替都會改變資料格式。
 - (a) 偽造 Vault（F1）：已轉成 `cli/osv/tests/security.rs` 的 `f1_forged_vault_is_rejected`，標為 `#[ignore]`，用 `cargo test --test security -- --ignored` 執行會失敗（確認它真的偵測得到問題）。F1 修好後移除 `ignore`。
 - (b) 版本回滾（F2）：沒有轉成測試。PoC 只證明 `item::open` 信任傳入的版本號，真正的缺口是 `session.rs` 把伺服器回報的版本號傳進去，而期望的行為（「拒絕低於本機見過的最高版本」）需要先設計本機 high-water mark 的介面，才寫得出測試。
 - (c) 轉址洩漏（F4）：已轉成三個回歸測試並修復，見上。
+
+## F11 到 F18 處理結果
+
+- **F11**：外掛新增用量上限（每帳號 100 個 Vault、每 Vault 10,000 個 Item、每 Item 1,000 版、每 Vault 512 MiB），含測試；`docs/threat-model.md` 說明部署時要設 `bound_claims`。`LIST items` 的 N+1 讀取因此有上界。
+- **F12**：listener 只接受帶有本次 `state` 與 `code` 或 `error` 的 callback，其餘回 404 並繼續等；同時綁 `127.0.0.1` 與 `[::1]`；每個連線一條 thread。
+- **F13**：新增 `term` 模組，輸出前把 C0、C1 與雙向文字控制字元換成 U+FFFD；Vault 名稱、Item 標題與欄位、錯誤訊息、授權網址都處理；`--field` 與 `read` 只在標準輸出是終端機時過濾，導入管線時保持原樣。授權網址只接受 http(s)。
+- **F14**：agent 對機密 `mlock` 與 `MADV_DONTDUMP`；所有 CLI 行程關閉 core dump 並設 `PR_SET_DUMPABLE=0`；agent 協定的請求與回應緩衝、token、私鑰的 `to_bytes()` 副本都用 `Zeroizing`。
+- **F15**：不實作。agent 代為簽章與解密在同 uid 惡意程式面前沒有實質好處，卻讓 agent 變成完整的金鑰後端；理由寫在 `docs/threat-model.md`。
+- **F16**：上限降為 256 MiB、10 次、16 路（CLI 與外掛一致）；帳號使用非預設參數時 `unlock` 先顯示。
+- **F17**：預設改用作業系統憑證庫（`platform-verifier`）；`OSV_CA_FILE` 可固定信任的 CA，壞檔案直接報錯。
+- **F18**：行為本來就正確，補上文件說明沒有 keyring 時 Secret Key 不是獨立因子，並建議無頭環境用 `--ask-secret-key`。

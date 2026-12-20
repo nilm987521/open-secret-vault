@@ -7,7 +7,6 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use data_encoding::BASE64;
 use serde_json::{Value, json};
-use std::time::Duration;
 
 /// 呼叫端需要區分處理的錯誤。其餘一律是一般錯誤。
 #[derive(Debug, thiserror::Error)]
@@ -63,14 +62,7 @@ pub struct ItemSummary {
 
 impl Api {
     pub fn new(address: &str, mount: &str, token: String) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // OpenBao 的 API 不需要轉址（HA 的 standby 由伺服器內部轉發）。跟隨轉址會把 X-Vault-Token
-            // 帶給任意主機，並讓 https 被導到 http，所以一律不跟隨，3xx 視為錯誤。
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+        let agent = crate::net::agent().unwrap_or_else(|e| { eprintln!("error: {e:#}"); std::process::exit(1) });
         Self { base: format!("{address}/v1/{mount}"), token: zeroize::Zeroizing::new(token), agent }
     }
 
@@ -79,6 +71,7 @@ impl Api {
             .as_array()
             .map(|a| a.iter().filter_map(|e| e.as_str()).map(|s| s.trim().replace("\n\t* ", " ").replace('\n', " ")).collect::<Vec<_>>().join("; "))
             .filter(|s| !s.is_empty())
+            .map(|s| crate::term::safe(&s).into_owned())
             .unwrap_or_else(|| format!("HTTP {status}"))
     }
 

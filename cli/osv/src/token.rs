@@ -14,7 +14,7 @@ const AGENT_NAME: &str = "openbao.token";
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
-    token: String,
+    token: Zeroizing<String>,
     /// Unix 秒；`None` 表示 OpenBao 沒有回報到期時間。
     expires_at: Option<u64>,
 }
@@ -47,7 +47,7 @@ pub fn current(socket: &Path) -> Result<Option<(Zeroizing<String>, Source)>> {
         Some(t) => Some(t - now()),
         None => None,
     };
-    Ok(Some((Zeroizing::new(s.token), Source::Agent { expires_in })))
+    Ok(Some((s.token, Source::Agent { expires_in })))
 }
 
 /// 取得 token。沒有時：`allow_login` 且在互動終端機就直接引導登入，否則回報錯誤。
@@ -67,9 +67,10 @@ pub fn login(cfg: &Config, socket: &Path) -> Result<Zeroizing<String>> {
     let granted = oidc::login(&cfg.address, &cfg.oidc_mount, cfg.oidc_role.as_deref(), &cfg.oidc_redirect_uri, &mut std::io::stderr())?;
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    let stored = Stored { token: granted.token.clone(), expires_at: granted.ttl.map(|t| now() + t.as_secs()) };
-    client.set(AGENT_NAME, &serde_json::to_vec(&stored)?)?;
-    Ok(Zeroizing::new(granted.token))
+    let token = granted.token;
+    let stored = Stored { token: token.clone(), expires_at: granted.ttl.map(|t| now() + t.as_secs()) };
+    client.set(AGENT_NAME, &Zeroizing::new(serde_json::to_vec(&stored)?))?;
+    Ok(token)
 }
 
 pub fn logout(socket: &Path) -> Result<bool> {

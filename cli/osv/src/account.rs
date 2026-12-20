@@ -20,10 +20,10 @@ pub const MIN_PASSWORD_CHARS: usize = 10;
 /// 客戶端可接受的 KDF 參數範圍。伺服器若被攻破，可能回傳過弱的參數誘使客戶端降級，
 /// 或過強的參數讓客戶端耗盡記憶體，所以兩端都要檢查。
 pub const MIN_MEMORY_KIB: u32 = 19 * 1024;
-pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+pub const MAX_MEMORY_KIB: u32 = 256 * 1024;
 pub const MIN_ITERATIONS: u32 = 2;
-pub const MAX_ITERATIONS: u32 = 100;
-pub const MAX_PARALLELISM: u32 = 64;
+pub const MAX_ITERATIONS: u32 = 10;
+pub const MAX_PARALLELISM: u32 = 16;
 
 /// 與外掛 `accounts/me` 的欄位一一對應（base64 字串）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

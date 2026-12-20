@@ -27,10 +27,10 @@ impl Client {
         let conn = UnixStream::connect(&self.socket).with_context(|| format!("agent not running ({})", self.socket.display()))?;
         conn.set_read_timeout(Some(Duration::from_secs(5)))?;
         conn.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut out = serde_json::to_vec(req)?;
+        let mut out = Zeroizing::new(serde_json::to_vec(req)?);
         out.push(b'\n');
         (&conn).write_all(&out)?;
-        let mut line = Vec::new();
+        let mut line = Zeroizing::new(Vec::new());
         BufReader::new((&conn).take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut line)?;
         serde_json::from_slice(&line).context("malformed agent response")
     }
@@ -45,7 +45,7 @@ impl Client {
 
     pub fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         match self.request(&Request::Get { name: name.into() })? {
-            Response::Value { value } => Ok(Some(Zeroizing::new(decode_value(&value).context("bad value")?))),
+            Response::Value { value } => Ok(Some(decode_value(&value).context("bad value")?)),
             Response::NotFound => Ok(None),
             Response::Error { message } => bail!("agent: {message}"),
             other => bail!("unexpected agent response: {other:?}"),

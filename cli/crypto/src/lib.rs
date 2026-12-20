@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn keypair_serialization_roundtrip() {
         let (sk, pk) = wrap::generate_keypair();
-        let sk2 = wrap::PrivateKey::from_bytes(&sk.to_bytes()).unwrap();
+        let sk2 = wrap::PrivateKey::from_bytes(&sk.to_bytes()[..]).unwrap();
         let pk2 = wrap::PublicKey::from_bytes(&pk.to_bytes()).unwrap();
         assert_eq!(sk2.public_key().to_bytes(), pk2.to_bytes());
         assert!(wrap::PublicKey::from_bytes(&[0u8; 5]).is_err());
@@ -127,7 +127,7 @@ mod tests {
         // 註冊：以 Account Unlock Key 與 Recovery Key 分別包裝同一把私鑰。
         let (sk, pk) = wrap::generate_keypair();
         let (_, rraw) = codes::generate_recovery_code().unwrap();
-        let blob = aead::encrypt(&codes::recovery_key(&rraw), b"acct", &sk.to_bytes()).unwrap();
+        let blob = aead::encrypt(&codes::recovery_key(&rraw), b"acct", &sk.to_bytes()[..]).unwrap();
         let back = aead::decrypt(&codes::recovery_key(&rraw), b"acct", &blob).unwrap();
         assert_eq!(wrap::PrivateKey::from_bytes(&back).unwrap().public_key().to_bytes(), pk.to_bytes());
     }

@@ -14,5 +14,7 @@ pub mod kit;
 pub mod reference;
 pub mod resolve;
 pub mod session;
+pub mod net;
+pub mod term;
 pub mod token;
 pub mod vault;

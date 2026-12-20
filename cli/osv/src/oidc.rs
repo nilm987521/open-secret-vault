@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+use zeroize::Zeroizing;
 
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -28,9 +29,13 @@ pub struct AuthUrl {
 /// OpenBao 回傳的授權網址帶有 state 與 nonce；之後換 token 時要原樣帶回。
 pub fn parse_auth_url(url: &str) -> Result<AuthUrl> {
     let u = Url::parse(url).context("OpenBao returned an invalid authorization URL")?;
+    // 印出的是 Url 正規化後的字串（控制字元會被百分比編碼），而且只允許 http(s)
+    if !matches!(u.scheme(), "http" | "https") {
+        bail!("the authorization URL is not an http(s) URL");
+    }
     let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
     match (get("state"), get("nonce")) {
-        (Some(state), Some(nonce)) if !state.is_empty() && !nonce.is_empty() => Ok(AuthUrl { url: url.to_string(), state, nonce }),
+        (Some(state), Some(nonce)) if !state.is_empty() && !nonce.is_empty() => Ok(AuthUrl { url: u.to_string(), state, nonce }),
         _ => bail!("the authorization URL has no state or nonce"),
     }
 }
@@ -45,7 +50,7 @@ pub fn parse_callback(input: &str, expected_state: &str) -> Result<String> {
     };
     let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
     if let Some(err) = get("error") {
-        bail!("the identity provider reported an error: {err}");
+        bail!("the identity provider reported an error: {}", crate::term::safe(&err));
     }
     let (Some(state), Some(code)) = (get("state"), get("code")) else {
         bail!("the URL has no state or code; paste the full address the browser ended on");
@@ -57,7 +62,7 @@ pub fn parse_callback(input: &str, expected_state: &str) -> Result<String> {
 }
 
 pub struct Granted {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub ttl: Option<Duration>,
 }
 
@@ -69,12 +74,12 @@ pub struct Oidc {
 
 impl Oidc {
     pub fn new(address: &str, oidc_mount: &str) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_global(Some(Duration::from_secs(30))).build().into();
+        let agent = crate::net::agent().unwrap_or_else(|e| { eprintln!("error: {e:#}"); std::process::exit(1) });
         Self { address: address.to_string(), mount: oidc_mount.to_string(), agent }
     }
 
     fn err(v: &Value, status: u16) -> String {
-        v["errors"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join("; ")).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("HTTP {status}"))
+        v["errors"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join("; ")).filter(|s| !s.is_empty()).map(|s| crate::term::safe(&s).into_owned()).unwrap_or_else(|| format!("HTTP {status}"))
     }
 
     pub fn auth_url(&self, role: Option<&str>, redirect_uri: &str) -> Result<AuthUrl> {
@@ -101,52 +106,89 @@ impl Oidc {
             .call()
             .context("cannot reach OpenBao")?;
         let status = resp.status().as_u16();
-        let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        let mut v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
         if status != 200 {
             bail!("login failed: {}", Self::err(&v, status));
         }
-        let token = v["auth"]["client_token"].as_str().context("no token in the response")?.to_string();
+        // 把 token 從 JSON 樹裡「搬出來」，這樣它只剩一份、而且在 Zeroizing 裡
+        let Value::String(token) = v["auth"]["client_token"].take() else { bail!("no token in the response") };
+        let token = Zeroizing::new(token);
         let ttl = v["auth"]["lease_duration"].as_u64().filter(|t| *t > 0).map(Duration::from_secs);
         Ok(Granted { token, ttl })
     }
 }
 
-fn listen_addr(redirect_uri: &str) -> Option<(String, String)> {
+/// redirect_uri 指向本機時，回傳要監聽的位址（IPv4 與 IPv6 loopback）與路徑。
+/// 瀏覽器可能把 `localhost` 解析成 `::1`，只綁 IPv4 會讓另一個使用者有機會綁住 `[::1]` 同一個埠而截走 code。
+fn listen_addrs(redirect_uri: &str) -> Option<(Vec<String>, String)> {
     let u = Url::parse(redirect_uri).ok()?;
     let host = u.host_str()?;
     if !matches!(host, "localhost" | "127.0.0.1") {
         return None; // 遠端的 redirect_uri 無法由本機接住，只能貼回
     }
-    Some((format!("127.0.0.1:{}", u.port_or_known_default()?), u.path().to_string()))
+    let port = u.port_or_known_default()?;
+    Some((vec![format!("127.0.0.1:{port}"), format!("[::1]:{port}")], u.path().to_string()))
 }
 
-/// 在本機監聽 redirect_uri，收到帶有 `code` 的請求就回傳整個網址。直到 `deadline` 或對方關閉通道為止。
-fn listen(addr: &str, path: &str, tx: mpsc::Sender<String>, deadline: Instant) {
-    let Ok(l) = TcpListener::bind(addr) else { return };
-    let _ = l.set_nonblocking(true);
-    while Instant::now() < deadline {
-        match l.accept() {
-            Ok((mut s, _)) => {
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut line = String::new();
-                if std::io::BufReader::new((&s).take(8192)).read_line(&mut line).is_err() {
-                    continue;
+/// 這個請求是不是我們等的 callback：路徑相符，且帶有我們這次登入的 `state`，以及 `code` 或 `error`。
+/// 其他任何請求（網頁上的 `fetch('http://localhost:8250/...')`、別的行程的探測）一律當作雜訊忽略，
+/// 否則任何人都能送一個請求讓登入中止。
+fn is_our_callback(target: &str, path: &str, state: &str) -> bool {
+    let Ok(u) = Url::parse(&format!("http://localhost{target}")) else { return false };
+    if u.path() != path {
+        return false;
+    }
+    let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+    get("state").as_deref() == Some(state) && (get("code").is_some() || get("error").is_some())
+}
+
+/// 處理一個連線。每個連線一條執行緒，慢速或卡住的連線不會擋住真正的 callback。
+fn serve_conn(mut s: std::net::TcpStream, path: &str, state: &str, tx: &mpsc::Sender<String>) {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = String::new();
+    if std::io::BufReader::new((&s).take(8192)).read_line(&mut line).is_err() {
+        return;
+    }
+    // "GET /oidc/callback?state=..&code=.. HTTP/1.1"
+    let target = line.split_whitespace().nth(1).unwrap_or("");
+    let ok = is_our_callback(target, path, state);
+    let (status, body) = if ok { ("200 OK", "<h1>Login complete</h1><p>You can close this tab and return to the terminal.</p>") } else { ("404 Not Found", "not found") };
+    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    if ok {
+        let _ = tx.send(format!("http://localhost{target}"));
+    }
+}
+
+/// 在本機監聽 redirect_uri，直到收到我們這次登入的 callback、`deadline` 或對方關閉通道為止。
+fn listen(addrs: &[String], path: &str, state: &str, tx: mpsc::Sender<String>, deadline: Instant) {
+    let listeners: Vec<TcpListener> = addrs.iter().filter_map(|a| TcpListener::bind(a).ok()).collect();
+    for l in &listeners {
+        let _ = l.set_nonblocking(true);
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    while Instant::now() < deadline && !done.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut idle = true;
+        for l in &listeners {
+            match l.accept() {
+                Ok((s, _)) => {
+                    idle = false;
+                    let (tx, path, state, done) = (tx.clone(), path.to_string(), state.to_string(), done.clone());
+                    std::thread::spawn(move || {
+                        let (probe_tx, probe_rx) = mpsc::channel();
+                        serve_conn(s, &path, &state, &probe_tx);
+                        if let Ok(url) = probe_rx.try_recv() {
+                            let _ = tx.send(url);
+                            done.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
                 }
-                // "GET /oidc/callback?state=..&code=.. HTTP/1.1"
-                let target = line.split_whitespace().nth(1).unwrap_or("");
-                let ok = target.split('?').next() == Some(path) && target.contains('?');
-                let (status, body) = if ok { ("200 OK", "<h1>Login complete</h1><p>You can close this tab and return to the terminal.</p>") } else { ("404 Not Found", "not found") };
-                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                if ok && tx.send(format!("http://localhost{target}")).is_err() {
-                    return;
-                }
-                if ok {
-                    return;
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => return,
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -162,12 +204,13 @@ pub fn login(address: &str, oidc_mount: &str, role: Option<&str>, redirect_uri: 
     let client = Oidc::new(address, oidc_mount);
     let auth = client.auth_url(role, redirect_uri)?;
 
-    writeln!(out, "Open this URL in any browser and sign in:\n\n  {}\n", auth.url)?;
+    writeln!(out, "Open this URL in any browser and sign in:\n\n  {}\n", crate::term::safe(&auth.url))?;
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + LOGIN_TIMEOUT;
-    match listen_addr(redirect_uri) {
-        Some((addr, path)) => {
-            std::thread::spawn(move || listen(&addr, &path, tx, deadline));
+    match listen_addrs(redirect_uri) {
+        Some((addrs, path)) => {
+            let state = auth.state.clone();
+            std::thread::spawn(move || listen(&addrs, &path, &state, tx, deadline));
             writeln!(out, "On this machine the login completes by itself. On another machine (e.g. over SSH) the browser will end on a page that fails to load;\ncopy that page's full address, paste it here and press Enter:")?;
         }
         None => writeln!(out, "When the browser ends on a page that fails to load, copy that page's full address, paste it here and press Enter:")?,
@@ -237,36 +280,61 @@ mod tests {
 
     #[test]
     fn listen_addr_only_for_loopback() {
-        assert_eq!(listen_addr("http://localhost:8250/oidc/callback"), Some(("127.0.0.1:8250".into(), "/oidc/callback".into())));
-        assert_eq!(listen_addr("http://127.0.0.1:9/cb").unwrap().0, "127.0.0.1:9");
-        assert_eq!(listen_addr("https://login.example.com/cb"), None);
-        assert_eq!(listen_addr("garbage"), None);
+        assert_eq!(listen_addrs("http://localhost:8250/oidc/callback"), Some((vec!["127.0.0.1:8250".into(), "[::1]:8250".into()], "/oidc/callback".into())));
+        assert_eq!(listen_addrs("http://127.0.0.1:9/cb").unwrap().0[0], "127.0.0.1:9");
+        assert_eq!(listen_addrs("https://login.example.com/cb"), None);
+        assert_eq!(listen_addrs("garbage"), None);
     }
 
     #[test]
-    fn local_listener_catches_the_callback_and_ignores_noise() {
-        let port = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    fn only_our_own_callback_is_accepted() {
+        let ok = |t: &str| is_our_callback(t, "/oidc/callback", "st4te");
+        assert!(ok("/oidc/callback?state=st4te&code=abc"));
+        assert!(ok("/oidc/callback?state=st4te&error=access_denied"));
+        // 任何本機行程或網頁都能送的雜訊：不能讓登入中止
+        assert!(!ok("/oidc/callback?x"));
+        assert!(!ok("/oidc/callback"));
+        assert!(!ok("/oidc/callback?state=other&code=abc"), "someone else's state");
+        assert!(!ok("/oidc/callback?state=st4te"), "no code and no error");
+        assert!(!ok("/other?state=st4te&code=abc"));
+        assert!(!ok("garbage \x00"));
+    }
+
+    #[test]
+    fn listener_ignores_noise_and_serves_the_real_callback() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
         let (tx, rx) = mpsc::channel();
-        let addr = format!("127.0.0.1:{port}");
-        let a = addr.clone();
-        std::thread::spawn(move || listen(&a, "/oidc/callback", tx, Instant::now() + Duration::from_secs(10)));
-        let get = |path: &str| -> String {
-            for _ in 0..50 {
-                if let Ok(mut s) = std::net::TcpStream::connect(&addr) {
-                    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-                    let mut r = String::new();
-                    s.read_to_string(&mut r).unwrap();
-                    return r;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            panic!("listener did not start");
+        let addrs = vec![format!("127.0.0.1:{port}")];
+        std::thread::spawn(move || listen(&addrs, "/oidc/callback", "st4te", tx, Instant::now() + Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(200));
+        let get = |target: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(c, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
         };
-        assert!(get("/favicon.ico").starts_with("HTTP/1.1 404"));
-        assert!(get("/oidc/callback").starts_with("HTTP/1.1 404"), "no query, not a callback");
-        assert!(rx.try_recv().is_err());
-        assert!(get("/oidc/callback?state=s&code=c").starts_with("HTTP/1.1 200"));
-        let url = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(parse_callback(&url, "s").unwrap(), "c");
+        // 一個卡住不送資料的連線不會擋住後面的
+        let _stuck = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(get("/oidc/callback?x").contains("404"));
+        assert!(get("/oidc/callback?state=wrong&code=c").contains("404"));
+        assert!(rx.try_recv().is_err(), "noise must not end the login");
+        assert!(get("/oidc/callback?state=st4te&code=real").contains("200"));
+        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(parse_callback(&got, "st4te").unwrap(), "real");
+    }
+
+    #[test]
+    fn server_supplied_strings_cannot_carry_terminal_escapes() {
+        // 授權網址：控制字元會被百分比編碼，非 http(s) 的 scheme 被拒絕
+        let a = parse_auth_url("https://x/auth?state=a&nonce=b&note=\x1b[2J").unwrap();
+        assert!(!a.url.contains('\x1b'), "{}", a.url);
+        assert!(parse_auth_url("javascript:alert(1)?state=a&nonce=b").is_err());
+        assert!(parse_auth_url("file:///etc/passwd?state=a&nonce=b").is_err());
+        // IdP 回報的錯誤訊息
+        let e = parse_callback("?error=%1b%5b2Jboom&state=s", "s").unwrap_err().to_string();
+        assert!(!e.contains('\x1b') && e.contains("boom"), "{e}");
     }
 }

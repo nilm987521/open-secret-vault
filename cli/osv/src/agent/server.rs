@@ -33,6 +33,20 @@ pub fn harden_process() {
     }
 }
 
+/// 盡力把機密所在的記憶體頁固定在 RAM（不被換到 swap）。失敗（額度不足、非 Linux）不影響功能。
+fn pin(v: &[u8]) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+        let start = (v.as_ptr() as usize) & !(page - 1);
+        let end = (v.as_ptr() as usize + v.len() + page - 1) & !(page - 1);
+        libc::mlock(start as *const libc::c_void, end - start);
+        libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTDUMP);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = v;
+}
+
 /// 等到有新連線或逾時，讓請求不必等輪詢間隔。
 fn wait_readable(l: &UnixListener, timeout: Duration) {
     let mut p = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -104,7 +118,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stop: &AtomicBool, idle: Durat
     conn.set_nonblocking(false)?;
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     conn.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = Vec::new();
+    let mut line = Zeroizing::new(Vec::new());
     BufReader::new((&conn).take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut line)?;
     let resp = if line.len() > MAX_LINE {
         Response::Error { message: "request too large".into() }
@@ -114,7 +128,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stop: &AtomicBool, idle: Durat
             Err(_) => Response::Error { message: "malformed request".into() },
         }
     };
-    let mut out = serde_json::to_vec(&resp)?;
+    let mut out = Zeroizing::new(serde_json::to_vec(&resp)?);
     out.push(b'\n');
     (&conn).write_all(&out)?;
     Ok(())
@@ -138,7 +152,8 @@ fn dispatch(req: Request, state: &Mutex<State>, stop: &AtomicBool, idle: Duratio
             if !s.secrets.contains_key(&name) && s.secrets.len() >= MAX_ENTRIES {
                 return err("too many entries");
             }
-            s.secrets.insert(name, Zeroizing::new(v));
+            pin(&v);
+            s.secrets.insert(name, v);
             s.last_activity = Stamp::now();
             Response::Ok
         }
@@ -165,3 +180,27 @@ fn dispatch(req: Request, state: &Mutex<State>, stop: &AtomicBool, idle: Duratio
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm_lck_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|l| l.strip_prefix("VmLck:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn secrets_are_pinned_in_ram_when_the_system_allows_it() {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) };
+        if lim.rlim_cur < 1 << 20 {
+            eprintln!("skipped: RLIMIT_MEMLOCK is too small to test mlock");
+            return;
+        }
+        let before = vm_lck_kib();
+        let buf = vec![7u8; 8192];
+        pin(&buf);
+        assert!(vm_lck_kib() > before, "pin must lock the pages that hold the secret");
+    }
+}
+
