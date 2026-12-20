@@ -5,7 +5,12 @@ use anyhow::{Context, Result};
 use std::{io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}, path::PathBuf};
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "open-secret-vault";
+const DEFAULT_SERVICE: &str = "open-secret-vault";
+
+/// keyring 中的 service 名稱。測試以 `OSV_KEYRING_SERVICE` 改用獨立名稱，絕不碰使用者真正的項目。
+fn service() -> String {
+    std::env::var("OSV_KEYRING_SERVICE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_SERVICE.into())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
@@ -24,7 +29,7 @@ pub struct KeyringStore;
 
 impl KeyringStore {
     fn entry(profile: &str) -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(SERVICE, profile)?)
+        Ok(keyring::Entry::new(&service(), profile)?)
     }
 }
 

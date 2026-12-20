@@ -7,11 +7,13 @@ cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
 B="$ROOT/cli/target/debug/osv"
 W=$(mktemp -d)
+# 測試用獨立的 keyring service 名稱：清除時只會動到測試自己的項目，不會碰使用者真正的 Secret Key。
+export OSV_KEYRING_SERVICE="osv-e2e-$$-$RANDOM"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() {
   exec 3>&- 2>/dev/null || true
   OSV_DATA_DIR=$W/data XDG_RUNTIME_DIR=$W/run "$B" lock >/dev/null 2>&1 || true
-  command -v secret-tool >/dev/null && secret-tool clear service open-secret-vault 2>/dev/null || true
+  command -v secret-tool >/dev/null && secret-tool clear service "$OSV_KEYRING_SERVICE" 2>/dev/null || true
   jobs -p | xargs -r kill 2>/dev/null || true
   ./down.sh >/dev/null 2>&1 || true
   docker compose --profile oidc down -v >/dev/null 2>&1 || true

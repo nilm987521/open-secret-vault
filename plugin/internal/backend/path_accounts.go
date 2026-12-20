@@ -143,6 +143,9 @@ func (b *osvBackend) accountWrite(ctx context.Context, req *logical.Request, d *
 	if err != nil {
 		return nil, err
 	}
+	// 讀改寫必須序列化，否則兩個帶相同 expected_version（或都是首次註冊）的請求會同時通過檢查，
+	// 後寫者覆蓋先寫者，先寫者拿到的 Emergency Kit 就成了廢紙。
+	defer b.locks.lock("account:" + id)()
 	a, err := b.loadAccount(ctx, req.Storage, id)
 	if err != nil {
 		return nil, err

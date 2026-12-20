@@ -438,7 +438,9 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
                     println!("tags: {}", info.item.tags.join(", "));
                 }
                 for f in &info.item.fields {
-                    let shown = if f.kind == FieldType::Concealed && !reveal { "********".to_string() } else { f.value.clone() };
+                    // otpauth:// 內含長期有效的 2FA 種子，與密碼一樣要遮蔽。
+                    let secret = matches!(f.kind, FieldType::Concealed | FieldType::Otp);
+                    let shown = if secret && !reveal { "********".to_string() } else { f.value.clone() };
                     println!("  {}: {}", f.label, shown);
                 }
             }

@@ -24,9 +24,9 @@
 | F4 | Medium | fixed | HTTP 客戶端預設跟隨轉址並把 `X-Vault-Token` 帶給任意主機；https 可被轉到 http | `cli/osv/src/api.rs`、`oidc.rs` | 是 |
 | F5 | Medium | open | agent 閒置計時用單調時鐘，系統休眠時不走 | `cli/osv/src/agent/server.rs` | 否 |
 | F6 | Medium | open | 註冊與復原的上傳失敗（含逾時）就刪除 Emergency Kit，可能永久鎖死 | `cli/osv/src/main.rs`（register、recover） | 是 |
-| F7 | Medium | open | `accounts/me` 的讀改寫沒有鎖，並行更新會 lost update | `path_accounts.go` | 是 |
+| F7 | Medium | fixed | `accounts/me` 的讀改寫沒有鎖，並行更新會 lost update | `path_accounts.go` | 是 |
 | F8 | Medium | open | Kit 把 Recovery Code 與 Secret Key 放同一張紙；Recovery Code 單獨就能解開私鑰；Kit 還建議寫下 Master Password | `cli/osv/src/kit.rs`、`cli/crypto/src/codes.rs` | 否 |
-| F9 | Medium | open | `item get` 不遮蔽 `otp` 欄位 | `main.rs`（item get） | 是 |
+| F9 | Medium | fixed | `item get` 不遮蔽 `otp` 欄位 | `main.rs`（item get） | 是 |
 | F10 | Medium | open | Master Password 沒做 Unicode 正規化，換輸入法或平台可能解不開 | `cli/osv/src/account.rs` | 否 |
 | F11 | Low | open | Vault、Item、版本數與總量沒有上限；OIDC role 不限網域時任何 Google 帳號都能消耗儲存；`LIST items` 有 N+1 讀取 | plugin 全部寫入路徑 | 否 |
 | F12 | Low | open | OIDC 本機 listener：任何本機請求帶 `?` 就會讓登入中止；只綁 IPv4 但 redirect 用 `localhost`；一次只處理一個連線 | `cli/osv/src/oidc.rs` | 否 |
@@ -36,7 +36,7 @@
 | F16 | Low | open | KDF 參數上限過大（1 GiB 乘 100 次），惡意伺服器可讓 `unlock` 長時間耗資源 | `account.rs`、`path_accounts.go` | 否 |
 | F17 | Low | open | 只信任內建的 webpki 根憑證，無法使用系統 CA 或企業私有 CA | `ureq` 設定 | 否 |
 | F18 | Low | open | 沒有 keyring 時 Secret Key 以明文檔案存在磁碟，不算真正的第二因子 | `cli/osv/src/keystore.rs` | 否 |
-| F19 | Low | open | `e2e.sh` 與 `e2e-oidc.sh` 會 `secret-tool clear` 整個 service，會清掉真實的 Secret Key（建議最先修） | `dev/e2e.sh`、`dev/e2e-oidc.sh` | 是 |
+| F19 | Low | fixed | `e2e.sh` 與 `e2e-oidc.sh` 會 `secret-tool clear` 整個 service，會清掉真實的 Secret Key（建議最先修） | `dev/e2e.sh`、`dev/e2e-oidc.sh` | 是 |
 
 ### 各項說明與建議修法
 
@@ -59,14 +59,16 @@
 **F6 Kit 被刪除。** `put_account` 的任何錯誤都會 `remove_file(kit_path)`，包括逾時與連線重設。復原時若伺服器其實已寫入，新的 Secret Key 與 Recovery Code 只存在剛被刪掉的 Kit 內，舊的已失效。
 修法：只在確定伺服器未接受時（明確的 4xx，如 409）才刪；不確定時保留並改名為 `*.pending`，並提示使用者。更好的做法是先 GET 確認伺服器上的版本是否已變。
 
-**F7 Account 無鎖。** vaults 與 items 用 `b.locks`，`accountWrite` 沒有。兩台裝置同時復原會有一台的 Kit 變廢紙。
+**F7 Account 無鎖。（已修復）** vaults 與 items 用 `b.locks`，`accountWrite` 沒有。兩台裝置同時復原會有一台的 Kit 變廢紙。
 修法：以 `acct:<entity>` 為鍵加鎖，並補並行測試。
+修復後驗證：新增 `TestAccountConcurrentWritersExactlyOneWins`（首次註冊與更新各 20 個並行請求）；把鎖拿掉時，首次註冊有 4 到 13 個請求同時成功，加上鎖後恰好 1 個，`-race` 通過。
 
 **F8 Kit 內容集中。** Kit 同時含 Secret Key 與 Recovery Code，偷到 Kit 加上伺服器存取（或備份）等於全部淪陷。1Password 的 Kit 只有 Secret Key。
 修法：把 Recovery Code 分成獨立檔案或獨立頁；移除「寫下 Master Password」欄位；加上 `osv passwd` 讓使用者不必動用 Recovery Code 換密碼。
 
-**F9 OTP 不遮蔽。** 只有 `FieldType::Concealed` 才遮蔽；`otpauth://…secret=` 是長期有效的 2FA 種子，會印在終端機與捲動緩衝區。
+**F9 OTP 不遮蔽。（已修復）** 只有 `FieldType::Concealed` 才遮蔽；`otpauth://…secret=` 是長期有效的 2FA 種子，會印在終端機與捲動緩衝區。
 修法：`Otp` 也遮蔽。
+修復後驗證：`dev/e2e.sh` 檢查預設遮蔽、`--reveal` 與 `--field` 仍可取得。
 
 **F10 Unicode。** `master_password.as_bytes()` 直接進 Argon2。同一密碼在 NFC 與 NFD、全形與半形下位元組不同。
 修法：KDF 前做 NFKC 正規化，並寫入 `schema_version`。既有資料是未正規化的，新版本要同時嘗試兩種；趁沒有真實使用者時改最便宜。
@@ -88,7 +90,8 @@
 
 **F18 檔案儲存。** 寫入方式正確（0700、0600、原子替換），只是沒有 keyring 時不能視為第二因子；文件應講清楚。
 
-**F19 測試腳本清掉真實 keyring。** 改用獨立的 service 名稱（以環境變數覆寫），或設旗標讓 `osv` 在測試時不碰 keyring 而走 `OSV_DATA_DIR`。
+**F19 測試腳本清掉真實 keyring。（已修復）** 改用獨立的 service 名稱（以環境變數覆寫），或設旗標讓 `osv` 在測試時不碰 keyring 而走 `OSV_DATA_DIR`。
+修復後驗證：`osv` 支援 `OSV_KEYRING_SERVICE`，兩支 e2e 腳本改用 `osv-e2e-*` 的獨立名稱。驗證時先在真正的 service 名稱下放一個 canary 項目，兩支腳本跑完後 canary 仍在，之後我才手動移除。
 
 ## 補充觀察
 

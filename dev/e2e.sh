@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 端對端測試：啟動 dev 環境、以真實的 osv 與外掛走完註冊、Vault、Item 與並行修改。
 # 需要 docker、curl、python3，並已執行 `cargo build --manifest-path ../cli/Cargo.toml`。
-# 會暫時寫入作業系統的 keyring（service 為 open-secret-vault），結束時清除。
+# 會暫時寫入作業系統的 keyring，但使用獨立的 service 名稱（osv-e2e-*），結束時只清除它自己，不碰真正的項目。
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -9,10 +9,12 @@ B="$ROOT/cli/target/debug/osv"
 PORT="${OSV_DEV_PORT:-18200}"
 A="http://127.0.0.1:$PORT/v1"
 W=$(mktemp -d)
+# 測試用獨立的 keyring service 名稱：清除時只會動到測試自己的項目，不會碰使用者真正的 Secret Key。
+export OSV_KEYRING_SERVICE="osv-e2e-$$-$RANDOM"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() {
   OSV_DATA_DIR=$W/data XDG_RUNTIME_DIR=$W/run "$B" lock >/dev/null 2>&1 || true
-  command -v secret-tool >/dev/null && secret-tool clear service open-secret-vault 2>/dev/null || true
+  command -v secret-tool >/dev/null && secret-tool clear service "$OSV_KEYRING_SERVICE" 2>/dev/null || true
   ./down.sh >/dev/null 2>&1 || true
   rm -rf "$W"
 }
@@ -40,6 +42,15 @@ echo "item basics"
 ID=$(printf 'pw0\n' | $B item create personal --title Race --field username=u --field site=s --field concealed:password 2>/dev/null)
 $B item get personal "$ID" | grep -q '\*\*\*\*' || fail "concealed field not masked"
 [ "$($B item get personal "$ID" --field username)" = u ] || fail "field read"
+
+# F9：otp 欄位（含長期有效的 2FA 種子）與密碼一樣預設遮蔽
+OTPID=$($B item create personal --title Otp --field "otp:2fa=otpauth://totp/x?secret=SEEDSEEDSEED" 2>/dev/null)
+OUT=$($B item get personal "$OTPID")
+[[ "$OUT" != *SEEDSEED* ]] || fail "otp seed shown without --reveal"
+[[ "$OUT" == *"2fa: ********"* ]] || fail "otp field not masked: $OUT"
+[[ "$($B item get personal "$OTPID" --reveal)" == *SEEDSEEDSEED* ]] || fail "--reveal does not show the otp"
+[ "$($B item get personal "$OTPID" --field 2fa)" = "otpauth://totp/x?secret=SEEDSEEDSEED" ] || fail "--field does not return the otp"
+$B item delete personal "$OTPID" --yes >/dev/null
 
 echo "concurrent edit, different fields: merged"
 ( { sleep 2; echo A-password; } | $B item edit personal "$ID" --field concealed:password >"$W/a.txt" 2>&1 & )
@@ -97,7 +108,7 @@ NEW_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit2.txt"); NEW_RC=$(grep -o 'OSVR1-[A-Z0
 [ "$($B read 'op://Personal/DB%20Prod/username')" = dbuser ] || fail "vault unreadable after recovery (agent was unlocked by recover)"
 $B lock >/dev/null
 echo "$PW" | $B unlock --password-stdin >/dev/null 2>&1 && fail "old password still works"
-secret-tool clear service open-secret-vault
+secret-tool clear service "$OSV_KEYRING_SERVICE"
 printf '%s\n%s\n' "$PW" "$OLD_SK" | $B unlock --password-stdin >/dev/null 2>&1 && fail "old password + old Secret Key still work"
 printf '%s\n%s\n' "$NEW_PW" "$OLD_SK" | $B unlock --password-stdin >/dev/null 2>&1 && fail "new password + old Secret Key works"
 printf '%s\n%s\n' "$NEW_PW" "$NEW_SK" | $B unlock --password-stdin >/dev/null || fail "new credentials do not unlock"
@@ -107,8 +118,8 @@ printf '%s\n%s\n' "$OLD_RC" "another new password" | $B recover --stdin --kit-pa
 PW="$NEW_PW"; echo "$PW" | $B unlock --password-stdin >/dev/null
 # 另一台裝置存的是舊的 Secret Key：一般 unlock 失敗，--ask-secret-key 改輸入新的後成功並覆蓋舊值
 $B lock >/dev/null
-secret-tool clear service open-secret-vault
-printf '%s\n' "$OLD_SK" | secret-tool store --label=stale service open-secret-vault 2>/dev/null || true
+secret-tool clear service "$OSV_KEYRING_SERVICE"
+printf '%s\n' "$OLD_SK" | secret-tool store --label=stale service "$OSV_KEYRING_SERVICE" 2>/dev/null || true
 echo "$PW" | $B unlock --password-stdin >/dev/null 2>&1 && fail "unlock with a stale stored Secret Key succeeded"
 printf '%s\n%s\n' "$PW" "$NEW_SK" | $B unlock --password-stdin --ask-secret-key >/dev/null || fail "--ask-secret-key did not unlock"
 $B lock >/dev/null; echo "$PW" | $B unlock --password-stdin >/dev/null || fail "new Secret Key was not stored"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -162,5 +163,51 @@ func TestAccountStoresNoPlaintextFields(t *testing.T) {
 		if strings.Contains(strings.ToLower(string(e.Value)), bad) {
 			t.Fatalf("stored account contains %q", bad)
 		}
+	}
+}
+
+// F7：同一個身分的並行寫入必須序列化；否則多個請求會同時通過 expected_version 檢查。
+func TestAccountConcurrentWritersExactlyOneWins(t *testing.T) {
+	b, s := testBackend(t), &logical.InmemStorage{}
+
+	// 首次註冊：20 個並行請求，只有一個能成功
+	run := func(mk func(i int) map[string]interface{}) (ok int) {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				resp, err := do(t, b, s, logical.UpdateOperation, "alice", mk(i))
+				if err == nil && (resp == nil || !resp.IsError()) {
+					mu.Lock()
+					ok++
+					mu.Unlock()
+				}
+			}(i)
+		}
+		wg.Wait()
+		return ok
+	}
+	if ok := run(func(i int) map[string]interface{} {
+		m := validAccount()
+		m["public_key"] = b64(32, byte(i))
+		return m
+	}); ok != 1 {
+		t.Fatalf("first registration: %d writers succeeded, want 1", ok)
+	}
+
+	// 更新：全部帶 expected_version=1，只有一個能成功，版本只前進一步
+	if ok := run(func(i int) map[string]interface{} {
+		m := validAccount()
+		m["encrypted_private_key"] = b64(72, byte(i))
+		m["expected_version"] = 1
+		return m
+	}); ok != 1 {
+		t.Fatalf("update: %d writers succeeded, want 1", ok)
+	}
+	resp, _ := do(t, b, s, logical.ReadOperation, "alice", nil)
+	if resp.Data["version"] != 2 {
+		t.Fatalf("version=%v, want 2", resp.Data["version"])
 	}
 }
