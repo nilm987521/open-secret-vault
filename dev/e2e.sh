@@ -161,6 +161,48 @@ OUT=$($B import csv "$W/in.csv" --vault personal)
 [[ "$OUT" == *"0 item(s) to import, 3 duplicate(s) skipped"* ]] || fail "re-import not idempotent: $OUT"
 [ "$($B item list personal | wc -l)" = "$((BEFORE + 3))" ] || fail "re-import created duplicates"
 
+echo "passwd"
+NEWPW="changed master password"
+printf '%s\n%s\n' "wrong current password" "$NEWPW" | $B passwd --password-stdin >/dev/null 2>&1 && fail "passwd accepted a wrong current password"
+printf '%s\n%s\n' "$PW" "short" | $B passwd --password-stdin >/dev/null 2>&1 && fail "passwd accepted a weak new password"
+printf '%s\n%s\n' "$PW" "$NEWPW" | $B passwd --password-stdin >/dev/null || fail "passwd failed"
+$B lock >/dev/null
+echo "$PW" | $B unlock --password-stdin >/dev/null 2>&1 && fail "old password still works after passwd"
+echo "$NEWPW" | $B unlock --password-stdin >/dev/null || fail "new password does not unlock (the stored Secret Key must still work)"
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data unreadable after passwd"
+PW="$NEWPW"
+
+echo "rotate"
+BEFORE_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit2.txt"); BEFORE_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/rc2.txt")
+BEFORE_ITEMS=$($B item list personal | wc -l)
+printf '%s\n' "wrong password here" | $B rotate --password-stdin --kit-path "$W/kit-r0.txt" --recovery-path "$W/rc-r0.txt" >/dev/null 2>&1 && fail "rotate accepted a wrong password"
+[ ! -e "$W/kit-r0.txt" ] || fail "rotate wrote a kit for a failed attempt"
+OUT=$(printf '%s\n' "$PW" | $B rotate --password-stdin --kit-path "$W/kit-r.txt" --recovery-path "$W/rc-r.txt" 2>&1) || fail "rotate failed: $OUT"
+[[ "$OUT" == *"Rotation complete"* ]] || fail "unexpected rotate output: $OUT"
+R_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit-r.txt"); R_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/rc-r.txt")
+[ "$R_SK" != "$BEFORE_SK" ] && [ "$R_RC" != "$BEFORE_RC" ] || fail "rotate did not replace the Secret Key and Recovery Code"
+[ "$(stat -c %a "$W/kit-r.txt")" = 600 ] && [ "$(stat -c %a "$W/rc-r.txt")" = 600 ] || fail "rotation sheets not private"
+# 資料都在，歷史版本也還在
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data unreadable right after rotate"
+[ "$($B item list personal | wc -l)" = "$BEFORE_ITEMS" ] || fail "item count changed by rotate"
+$B item get personal "$ID" --version 1 --reveal | grep -q 'password: pw0' || fail "history lost by rotate"
+$B verify personal | grep -q "all signatures and hash chains valid" || fail "verify fails across the rotation"
+# 舊憑證全部失效：舊 Secret Key、舊 Recovery Code
+$B lock >/dev/null
+printf '%s\n%s\n' "$PW" "$BEFORE_SK" | $B unlock --password-stdin --ask-secret-key >/dev/null 2>&1 && fail "old Secret Key still unlocks"
+printf '%s\n%s\n' "$BEFORE_RC" "another new password" | $B recover --stdin --kit-path "$W/kit-x.txt" --recovery-path "$W/rc-x.txt" >/dev/null 2>&1 && fail "old Recovery Code still works"
+echo "$PW" | $B unlock --password-stdin >/dev/null || fail "the new Secret Key was not stored locally"
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data unreadable after re-unlock"
+# 新寫入照常運作（新的金鑰簽章、新的 Vault Key）
+NEWID=$($B item create personal --title AfterRotate --field concealed:password=fresh-secret 2>/dev/null) || fail "cannot write after rotation"
+[ "$($B read 'op://Personal/AfterRotate/password')" = fresh-secret ] || fail "write after rotation unreadable"
+# 新的 Recovery Code 有效（它會再換一次所有憑證，所以放在這一段的最後）
+printf '%s\n%s\n' "$R_RC" "$PW" | $B recover --stdin --kit-path "$W/kit-r2.txt" --recovery-path "$W/rc-r2.txt" >/dev/null || fail "new Recovery Code does not work"
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data unreadable after recovering a rotated account"
+$B item get personal "$ID" --version 1 --reveal | grep -q 'password: pw0' || fail "history lost after recovering a rotated account"
+$B verify personal >/dev/null || fail "verify fails after recovering a rotated account"
+rm -f "$W"/kit-r*.txt "$W"/rc-r*.txt
+
 # ---- ADR-0004：只有 token（沒有簽章金鑰）的人不能寫入任何東西 ----
 echo "token-only attacker"
 TH="X-Vault-Token: $OSV_TOKEN"
@@ -176,8 +218,8 @@ ACCT=$(curl -sf -H "$TH" "$A/osv/accounts/me" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)['data']
 d['encrypted_private_key']=d['recovery_wrapped_private_key']   # 想把受害者的私鑰換掉
+d['expected_version']=d['version']
 for k in ('version','entity_id','created_time','updated_time'): d.pop(k)
-d['expected_version']=2
 d['signature']='A'*86+'=='
 print(json.dumps(d))")
 attack "account overwrite with a bad signature" -X PUT "$A/osv/accounts/me" -d "$ACCT"

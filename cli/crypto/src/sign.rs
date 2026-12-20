@@ -138,8 +138,22 @@ pub fn account_message(a: &AccountRecord) -> Vec<u8> {
         .finish()
 }
 
-pub fn vault_message(vault_id: &str, version: u64, encrypted_metadata: &[u8], members_digest: &[u8; 32], signer: &str) -> Vec<u8> {
-    Message::new("vault/v2").str(vault_id).u64(version).bytes(&sha256(encrypted_metadata)).bytes(members_digest).str(signer).finish()
+/// `key_history` 是以目前 Vault Key 加密的舊 Vault Key 清單（沒有輪替過則為空）。
+pub fn vault_message(vault_id: &str, version: u64, encrypted_metadata: &[u8], members_digest: &[u8; 32], key_history: &[u8], signer: &str) -> Vec<u8> {
+    Message::new("vault/v2")
+        .str(vault_id)
+        .u64(version)
+        .bytes(&sha256(encrypted_metadata))
+        .bytes(members_digest)
+        .bytes(&sha256(key_history))
+        .str(signer)
+        .finish()
+}
+
+/// 輪替簽章金鑰時，**舊**金鑰對新的帳號訊息所做的簽章內容。與一般帳號簽章的標籤不同，
+/// 所以舊金鑰的一般簽章不會被當成同意輪替。
+pub fn account_rotation_message(old_signing_public_key: &[u8], account_message: &[u8]) -> Vec<u8> {
+    Message::new("account-rotation/v2").bytes(old_signing_public_key).bytes(account_message).finish()
 }
 
 pub fn vault_delete_message(vault_id: &str, expected_version: u64, signer: &str) -> Vec<u8> {
@@ -191,6 +205,20 @@ mod tests {
         assert_ne!(a, b);
         // 不同 label 不可互換
         assert_ne!(Message::new("item/v2").u64(1).finish(), Message::new("vault/v2").u64(1).finish());
+    }
+
+    #[test]
+    fn rotation_message_commits_to_the_old_key_and_the_account() {
+        let a = account_rotation_message(&[1; 32], b"acct");
+        assert_ne!(a, account_rotation_message(&[2; 32], b"acct"));
+        assert_ne!(a, account_rotation_message(&[1; 32], b"other"));
+        assert_ne!(a, b"acct".to_vec(), "a plain account signature must not double as consent to rotate");
+    }
+
+    #[test]
+    fn key_history_is_signed() {
+        let d = members_digest(&[]);
+        assert_ne!(vault_message("v", 1, b"m", &d, b"", "e"), vault_message("v", 1, b"m", &d, b"old keys", "e"));
     }
 
     #[test]

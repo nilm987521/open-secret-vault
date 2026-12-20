@@ -31,6 +31,8 @@ struct Store {
     hidden_items: HashSet<(String, String)>,
     /// 若設定，GET 最新版本時回傳這個版本號的舊紀錄（伺服器回滾）
     serve_version: BTreeMap<(String, String), usize>,
+    /// 接受這麼多次 Item 寫入之後，之後的 Item 寫入都回 500（模擬輪替搬移到一半中斷）
+    fail_item_puts_after: Option<usize>,
 }
 
 type Shared = Arc<Mutex<Store>>;
@@ -86,6 +88,17 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
             Some(v) if !st.hidden_vaults.contains(*id) => (200, v.clone()),
             _ => (404, Value::Null),
         },
+        ("PUT", ["vaults", id]) if st.vaults.contains_key(*id) => {
+            // 輪替：更新既有的 Vault（成員的包裝金鑰、metadata、key_history 與簽章）
+            let v = st.vaults.get_mut(*id).unwrap();
+            let version = body["expected_version"].as_u64().unwrap() + 1;
+            v["version"] = version.into();
+            v["encrypted_metadata"] = body["encrypted_metadata"].clone();
+            v["key_history"] = body["key_history"].clone();
+            v["signature"] = body["signature"].clone();
+            v["members"][0]["wrapped_vault_key"] = body["wrapped_vault_key"].clone();
+            (200, json!({"version": version}))
+        }
         ("PUT", ["vaults", id]) => {
             let (wk, meta, sig) = (body["wrapped_vault_key"].clone(), body["encrypted_metadata"].clone(), body["signature"].clone());
             st.vaults.insert(
@@ -112,6 +125,10 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
             if rec["deleted"] == true { (404, Value::Null) } else { (200, rec.clone()) }
         }
         ("PUT", ["vaults", vid, "items", iid]) => {
+            if let Some(left) = st.fail_item_puts_after.as_mut() {
+                if *left == 0 { return (500, Value::Null) }
+                *left -= 1;
+            }
             let recs = st.items.entry((vid.to_string(), iid.to_string())).or_default();
             let n = recs.len() + 1;
             recs.push(json!({"version": n, "envelope": body["envelope"], "deleted": false, "prev_hash": body["prev_hash"], "signature": body["signature"], "signer": ENTITY}));
@@ -146,7 +163,7 @@ fn rig() -> Rig {
 
 impl Rig {
     fn keys(&self) -> AccountKeys {
-        AccountKeys::from_bundle(&*self.keys.to_bundle()).unwrap()
+        AccountKeys::from_bundle(&self.keys.to_bundle()).unwrap()
     }
     /// 新的工作階段；`state` 是這個「裝置」的 Seen-state。
     fn session(&self, state: SeenState) -> Session {
@@ -318,7 +335,7 @@ fn a_replaced_account_is_rejected_at_session_start() {
     forged["entity_id"] = ENTITY.into();
     r.store.lock().unwrap().account = forged;
     let e = err(Session::with(Api::new(&r.addr, "osv", "t".into()), r.keys(), SeenState::in_memory()));
-    assert!(e.contains("invalid signature"), "{e}");
+    assert!(e.contains("not the ones this device holds"), "{e}");
 }
 
 /// Account 回滾：見過版本 2 的裝置，被餵版本 1 的舊（但簽章有效的）資料。
@@ -329,4 +346,145 @@ fn an_older_account_is_rejected_after_a_newer_one_was_seen() {
     state.observe_account(2, &[9u8; 32]).unwrap();
     let e = err(Session::with(Api::new(&r.addr, "osv", "t".into()), r.keys(), state));
     assert!(e.contains("rollback"), "{e}");
+}
+
+// ---- 金鑰輪替 ----
+
+fn set_account(r: &Rig, e: &osv::account::AccountEnvelope, version: u64) {
+    let mut d = serde_json::to_value(e).unwrap();
+    d["version"] = version.into();
+    d["entity_id"] = ENTITY.into();
+    r.store.lock().unwrap().account = d;
+}
+
+fn session_with(r: &Rig, keys: &AccountKeys) -> anyhow::Result<Session> {
+    Session::with(Api::new(&r.addr, "osv", "t".into()), AccountKeys::from_bundle(&keys.to_bundle()).unwrap(), SeenState::in_memory())
+}
+
+const PW: &str = "correct horse battery";
+fn fast() -> KdfParams {
+    KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 }
+}
+
+/// 建立一個有歷史的 Vault：item `db` 兩個版本、item `gone` 已刪除。
+fn populated() -> (Rig, String, String, String) {
+    let (r, s, v) = setup();
+    let db = s.create_item(&v, &item("db", "first")).unwrap();
+    let a = s.resolve_item(&v, &db).unwrap();
+    s.update_item(&v, &db, &a, item("db", "second")).unwrap();
+    let gone = s.create_item(&v, &item("gone", "x")).unwrap();
+    let g = s.resolve_item(&v, &gone).unwrap();
+    s.delete_item(&v, &g).unwrap();
+    (r, v.id, db, gone)
+}
+
+#[test]
+fn rotation_moves_everything_and_old_versions_stay_readable() {
+    let (r, vid, db, _) = populated();
+    let old = r.keys();
+    let reg = account::rotate(&old, old.rotate().unwrap(), PW, fast(), 2).unwrap();
+    set_account(&r, &reg.envelope, 2);
+
+    // 輪替進行中：用帶著舊私鑰的新金鑰，原本的資料仍然讀得到
+    let s1 = session_with(&r, &reg.keys).unwrap();
+    let v = s1.resolve_vault(&vid).unwrap();
+    assert!(v.needs_rotation);
+    assert_eq!(password(&s1.resolve_item(&v, &db).unwrap()), "second");
+
+    let (vaults, items) = s1.rotate_all().unwrap();
+    assert_eq!((vaults, items), (1, 1), "the deleted item is not re-encrypted");
+    assert_eq!(s1.rotate_all().unwrap(), (0, 0), "nothing left to move");
+
+    // 收尾：丟掉舊的加密私鑰
+    let (done, clean) = account::finish_rotation_unchecked(&reg.envelope, 2, PW, &reg.secret_key, &reg.recovery_code).unwrap();
+    set_account(&r, &done, 3);
+    let s2 = session_with(&r, &clean).unwrap();
+    let v = s2.resolve_vault(&vid).unwrap();
+    assert!(!v.needs_rotation && v.older.len() == 1);
+    assert_eq!(password(&s2.resolve_item(&v, &db).unwrap()), "second", "latest is under the new key");
+    // 輪替前的歷史版本仍然讀得到（舊 Vault Key 在歷史裡，舊簽章公鑰仍被信任）
+    assert_eq!(password(&s2.item_version(&v, &db, 1).unwrap().unwrap()), "first");
+    assert_eq!(password(&s2.item_version(&v, &db, 2).unwrap().unwrap()), "second");
+    assert_eq!(password(&s2.item_version(&v, &db, 3).unwrap().unwrap()), "second", "the re-encrypted version");
+    assert_eq!(s2.verify_vault(&v).unwrap().0, 1, "the signature chain verifies across the rotation");
+    // 新寫入用新金鑰
+    let again = s2.resolve_item(&v, &db).unwrap();
+    s2.update_item(&v, &db, &again, item("db", "third")).unwrap();
+    assert_eq!(password(&s2.resolve_item(&v, &db).unwrap()), "third");
+}
+
+/// 搬移到一半中斷之後，可以續做；中斷期間資料不會遺失。
+#[test]
+fn an_interrupted_rotation_can_be_resumed() {
+    let (r, vid, db, _) = populated();
+    let other = {
+        let s = r.session(SeenState::in_memory());
+        let v = s.resolve_vault(&vid).unwrap();
+        s.create_item(&v, &item("second item", "pw2")).unwrap()
+    };
+    let old = r.keys();
+    let reg = account::rotate(&old, old.rotate().unwrap(), PW, fast(), 2).unwrap();
+    set_account(&r, &reg.envelope, 2);
+    let s1 = session_with(&r, &reg.keys).unwrap();
+
+    r.store.lock().unwrap().fail_item_puts_after = Some(1); // 兩個存活 Item，只有第一個寫得進去
+    assert!(s1.rotate_all().is_err());
+    // 中斷期間：兩個 Item 都讀得到（一個在新 Vault Key 下，一個還在舊的）
+    let s1b = session_with(&r, &reg.keys).unwrap();
+    let v = s1b.resolve_vault(&vid).unwrap();
+    assert!(!v.needs_rotation, "the vault itself was already moved");
+    let titles: Vec<String> = s1b.items(&v).unwrap().into_iter().map(|i| i.item.title).collect();
+    assert_eq!(titles.len(), 2);
+
+    r.store.lock().unwrap().fail_item_puts_after = None;
+    assert_eq!(s1b.rotate_all().unwrap(), (0, 1), "only the item that was left behind is moved");
+    let _ = (db, other);
+}
+
+/// 輪替完成後，洩漏的舊簽章金鑰加上惡意伺服器，也不能偽造「最新版本」。
+#[test]
+fn after_rotation_a_latest_version_signed_by_the_retired_key_is_rejected() {
+    let (r, vid, db, _) = populated();
+    let old = r.keys();
+    let reg = account::rotate(&old, old.rotate().unwrap(), PW, fast(), 2).unwrap();
+    set_account(&r, &reg.envelope, 2);
+    session_with(&r, &reg.keys).unwrap().rotate_all().unwrap();
+    let (done, clean) = account::finish_rotation_unchecked(&reg.envelope, 2, PW, &reg.secret_key, &reg.recovery_code).unwrap();
+    set_account(&r, &done, 3);
+
+    // 伺服器用洩漏的舊簽章金鑰，在 db 的鏈上接一個「最新版本」
+    let s = session_with(&r, &clean).unwrap();
+    let v = s.resolve_vault(&vid).unwrap();
+    let head = s.resolve_item(&v, &db).unwrap();
+    let env = osv::item::seal(&v.key, &vid, &db, head.version + 1, &item("db", "attacker-value")).unwrap();
+    let msg = crypto::sign::item_message(&vid, &db, head.version + 1, &head.hash, &env, false, ENTITY);
+    {
+        let mut st = r.store.lock().unwrap();
+        let recs = st.items.get_mut(&(vid.clone(), db.clone())).unwrap();
+        recs.push(json!({"version": head.version + 1, "envelope": BASE64.encode(&env), "deleted": false,
+                         "prev_hash": BASE64.encode(&head.hash), "signature": BASE64.encode(&old.signing.sign(&msg)), "signer": ENTITY}));
+    }
+    let e = err(s.resolve_item(&v, &db));
+    assert!(e.contains("retired key"), "{e}");
+    // 同一把金鑰簽的刪除標記（想藏起這個 Item）也一樣
+    let tomb = crypto::sign::item_message(&vid, &db, head.version + 1, &head.hash, &[], true, ENTITY);
+    {
+        let mut st = r.store.lock().unwrap();
+        let recs = st.items.get_mut(&(vid.clone(), db.clone())).unwrap();
+        *recs.last_mut().unwrap() = json!({"version": head.version + 1, "envelope": "", "deleted": true,
+                         "prev_hash": BASE64.encode(&head.hash), "signature": BASE64.encode(&old.signing.sign(&tomb)), "signer": ENTITY});
+    }
+    let e = err(s.items(&v));
+    assert!(e.contains("retired key"), "{e}");
+}
+
+/// 還握著舊金鑰的裝置：Account 驗證失敗，並被告知該重新解鎖。
+#[test]
+fn a_device_holding_pre_rotation_keys_is_told_to_unlock_again() {
+    let (r, _, _, _) = populated();
+    let old = r.keys();
+    let reg = account::rotate(&old, old.rotate().unwrap(), PW, fast(), 2).unwrap();
+    set_account(&r, &reg.envelope, 2);
+    let e = err(session_with(&r, &old));
+    assert!(e.contains("osv unlock"), "{e}");
 }

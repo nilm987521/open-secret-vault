@@ -66,7 +66,13 @@ fn signing_vectors() {
                 let ms: Vec<Member> = wrapped.iter().map(|(e, r, w)| Member { entity: e, role: r, wrapped_vault_key: w }).collect();
                 let md = sign::members_digest(&ms);
                 assert_eq!(hex::encode(md), s("members_digest_hex"), "{name}");
-                sign::vault_message(&s("vault_id"), u("version"), &h(&c, "encrypted_metadata_hex"), &md, &s("signer"))
+                sign::vault_message(&s("vault_id"), u("version"), &h(&c, "encrypted_metadata_hex"), &md, &h(&c, "key_history_hex"), &s("signer"))
+            }
+            "account_rotation" => {
+                let msg = sign::account_rotation_message(&h(&c, "old_signing_public_key_hex"), &h(&c, "account_message_hex"));
+                // 舊金鑰的「同意輪替」簽章也要通過
+                VerifyingKey::from_bytes(&h(&c, "old_signing_public_key_hex")).unwrap().verify(&msg, &h(&c, "old_key_signature_hex")).expect("old key consent");
+                msg
             }
             "vault_delete" => sign::vault_delete_message(&s("vault_id"), u("expected_version"), &s("signer")),
             "item" => {

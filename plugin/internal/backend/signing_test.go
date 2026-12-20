@@ -54,7 +54,12 @@ func TestSigningVectorsMatchRust(t *testing.T) {
 			if got := hex.EncodeToString(membersDigest(members)); got != c["members_digest_hex"] {
 				t.Fatalf("%s: members digest %s", name, got)
 			}
-			msg = vaultMessage(c["vault_id"].(string), n(c, "version"), h(c, "encrypted_metadata_hex"), members, c["signer"].(string))
+			msg = vaultMessage(c["vault_id"].(string), n(c, "version"), h(c, "encrypted_metadata_hex"), members, h(c, "key_history_hex"), c["signer"].(string))
+		case "account_rotation":
+			msg = accountRotationMessage(h(c, "old_signing_public_key_hex"), h(c, "account_message_hex"))
+			if !verifySig(h(c, "old_signing_public_key_hex"), msg, h(c, "old_key_signature_hex")) {
+				t.Fatalf("%s: the old key's consent signature from Rust does not verify", name)
+			}
 		case "vault_delete":
 			msg = vaultDeleteMessage(c["vault_id"].(string), n(c, "expected_version"), c["signer"].(string))
 		case "item":
@@ -210,5 +215,125 @@ func TestAccountResponseCarriesTheCallersEntityID(t *testing.T) {
 	r := okReq(t, b, s, logical.ReadOperation, "alice", "accounts/me", nil)
 	if r.Data["entity_id"] != "alice" {
 		t.Fatalf("entity_id=%v", r.Data["entity_id"])
+	}
+}
+
+// ---- 金鑰輪替 ----
+
+func b64s(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// rotatedAccount 構造「換成 newKey」的帳號更新，並讓測試挑選每個簽章由誰簽。
+func rotatedAccount(t *testing.T, ver int, oldKey, newKey ed25519.PrivateKey, signNew, signOld ed25519.PrivateKey) map[string]interface{} {
+	t.Helper()
+	m := validAccount()
+	m["signing_public_key"] = b64s(newKey.Public().(ed25519.PublicKey))
+	m["expected_version"] = ver
+	acct := &account{
+		Version: ver + 1, SchemaVersion: accountSchemaVersion, PublicKey: dec(t, m["public_key"]), SigningPublicKey: dec(t, m["signing_public_key"]),
+		EncryptedPrivKey: dec(t, m["encrypted_private_key"]), RecoveryPrivKey: dec(t, m["recovery_wrapped_private_key"]),
+		KDFSalt: dec(t, m["kdf_salt"]), KDFMemoryKiB: 65536, KDFIterations: 3, KDFParallelism: 4,
+	}
+	msg := accountMessage(acct)
+	if signNew != nil {
+		m["signature"] = sigB64(signNew, msg)
+	} else {
+		m["signature"] = b64s(make([]byte, 64))
+	}
+	if signOld != nil {
+		m["rotation_signature"] = sigB64(signOld, accountRotationMessage(oldKey.Public().(ed25519.PublicKey), msg))
+	}
+	return m
+}
+
+func TestSigningKeyRotationNeedsBothKeys(t *testing.T) {
+	oldK, newK, other := testSigningKey("alice"), testSigningKey("alice-new"), testSigningKey("mallory")
+	fresh := func() (logical.Backend, logical.Storage) {
+		b, s := testBackend(t), &logical.InmemStorage{}
+		okReq(t, b, s, logical.UpdateOperation, "alice", "accounts/me", validAccount())
+		return b, s
+	}
+	reject := map[string]map[string]interface{}{
+		"no rotation signature":              rotatedAccount(t, 1, oldK, newK, newK, nil),
+		"rotation signed by the new key":     rotatedAccount(t, 1, oldK, newK, newK, newK),
+		"rotation signed by someone else":    rotatedAccount(t, 1, oldK, newK, newK, other),
+		"new key never proved it is held":    rotatedAccount(t, 1, oldK, newK, nil, oldK),
+		"new key signature from the old key": rotatedAccount(t, 1, oldK, newK, oldK, oldK),
+	}
+	for name, m := range reject {
+		b, s := fresh()
+		if _, err := rawReq(b, s, logical.UpdateOperation, "alice", "accounts/me", m); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+		if r := okReq(t, b, s, logical.ReadOperation, "alice", "accounts/me", nil); r.Data["version"] != 1 {
+			t.Fatalf("%s: account changed", name)
+		}
+	}
+
+	// 一般的簽章（沒有同意輪替的標籤）不能當成同意：舊金鑰簽的帳號訊息不算
+	b, s := fresh()
+	m := rotatedAccount(t, 1, oldK, newK, newK, nil)
+	acct := &account{Version: 2, SchemaVersion: accountSchemaVersion, PublicKey: dec(t, m["public_key"]), SigningPublicKey: dec(t, m["signing_public_key"]),
+		EncryptedPrivKey: dec(t, m["encrypted_private_key"]), RecoveryPrivKey: dec(t, m["recovery_wrapped_private_key"]),
+		KDFSalt: dec(t, m["kdf_salt"]), KDFMemoryKiB: 65536, KDFIterations: 3, KDFParallelism: 4}
+	m["rotation_signature"] = sigB64(oldK, accountMessage(acct))
+	if _, err := rawReq(b, s, logical.UpdateOperation, "alice", "accounts/me", m); err == nil {
+		t.Fatal("a plain account signature was accepted as consent to rotate")
+	}
+
+	// 兩個簽章都對：接受；之後舊金鑰寫不進任何東西，新金鑰可以
+	b, s = fresh()
+	newVault(t, b, s, "alice")
+	good := rotatedAccount(t, 1, oldK, newK, newK, oldK)
+	if resp, err := rawReq(b, s, logical.UpdateOperation, "alice", "accounts/me", good); err != nil || resp.IsError() {
+		t.Fatalf("valid rotation rejected: %v %v", resp, err)
+	}
+	r := okReq(t, b, s, logical.ReadOperation, "alice", "accounts/me", nil)
+	if r.Data["signing_public_key"] != good["signing_public_key"] || r.Data["version"] != 2 {
+		t.Fatalf("rotation not applied: %v", r.Data)
+	}
+	upd := func(k ed25519.PrivateKey) error {
+		meta := dec(t, b64(40, 9))
+		var v vault
+		getJSON(t.Context(), s, vaultKey(vid), &v)
+		_, err := rawReq(b, s, logical.UpdateOperation, "alice", "vaults/"+vid, map[string]interface{}{
+			"encrypted_metadata": b64(40, 9), "expected_version": v.Version,
+			"signature": sigB64(k, vaultMessage(vid, v.Version+1, meta, v.Members, v.KeyHistory, "alice")),
+		})
+		return err
+	}
+	if upd(oldK) == nil {
+		t.Fatal("the old signing key can still write after rotation")
+	}
+	if err := upd(newK); err != nil {
+		t.Fatalf("the new signing key cannot write: %v", err)
+	}
+}
+
+func TestVaultKeyRotationIsSignedAndStored(t *testing.T) {
+	b, s := testBackend(t), &logical.InmemStorage{}
+	newVault(t, b, s, "alice")
+	key := testSigningKey("alice")
+	var v vault
+	getJSON(t.Context(), s, vaultKey(vid), &v)
+
+	meta, wk, hist := dec(t, b64(40, 8)), dec(t, b64(80, 9)), dec(t, b64(49, 7))
+	send := func(sigHist []byte) (*logical.Response, error) {
+		members := map[string]vaultMember{"alice": {Role: "owner", WrappedVaultKey: wk}}
+		return rawReq(b, s, logical.UpdateOperation, "alice", "vaults/"+vid, map[string]interface{}{
+			"encrypted_metadata": b64s(meta), "wrapped_vault_key": b64s(wk), "key_history": b64s(hist), "expected_version": 1,
+			"signature": sigB64(key, vaultMessage(vid, 2, meta, members, sigHist, "alice")),
+		})
+	}
+	// 簽章涵蓋的 key_history 與送出的不同（有人換掉歷史）：拒絕
+	if _, err := send(dec(t, b64(49, 1))); err == nil {
+		t.Fatal("a swapped key history was accepted")
+	}
+	// 沒有換包裝金鑰、只換歷史也要簽對
+	if resp, err := send(hist); err != nil || resp.IsError() {
+		t.Fatalf("valid vault key rotation rejected: %v %v", resp, err)
+	}
+	r := okReq(t, b, s, logical.ReadOperation, "alice", "vaults/"+vid, nil)
+	if r.Data["key_history"] != b64s(hist) || r.Data["wrapped_vault_key"] != b64s(wk) || r.Data["version"] != 2 {
+		t.Fatalf("not stored: %v", r.Data)
 	}
 }

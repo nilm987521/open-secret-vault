@@ -104,14 +104,14 @@
 - **I1**：dev 設定都只綁 `127.0.0.1`，root token 固定為 `root` 且註明僅供開發。`openbao:2` 與 `dex:latest` 是浮動標籤，建議釘 digest。
 - **I2**：Item 的大小、更新時間、建立者 entity id 與版本數，伺服器看得到。大小可用於指紋辨識，可考慮補齊到固定級距。
 - **I3**：名稱比對在同名時要求改用 ID，沒有猜測，行為正確。搭配 F1 時名稱本身不可信，腳本建議一律用 ID。
-- **I4**：刪除 Item 只新增 tombstone，所有歷史永久保留且沒有 purge；Vault Key 與 Account Key Pair 都不輪替。外洩後輪替密碼無法真正移除舊值。
+- **I4**（Vault Key 與 Account Key Pair 的輪替已由 `osv rotate` 解決，見 `design-rotation.md`）：刪除 Item 只新增 tombstone，所有歷史永久保留且沒有 purge；Vault Key 與 Account Key Pair 都不輪替。外洩後輪替密碼無法真正移除舊值。
 
 ## 已知限制的重新評級
 
 | 限制 | 原本 | 調整後 | 原因 |
 |------|------|--------|------|
-| 復原不更換 Account Key Pair（issue 09） | Medium | **High** | 沒有任何路徑能輪替私鑰、Vault Key 或換 Master Password；懷疑 Recovery Code 外洩時沒有補救辦法，舊備份中的 recovery blob 永遠有效 |
-| 沒有 `osv passwd`、keyring 未實測 | Low | **Medium** | 使用者只能走復原流程換密碼 |
+| 復原不更換 Account Key Pair（issue 09） | Medium | **High**（已由 `osv rotate` 處理） | 沒有任何路徑能輪替私鑰、Vault Key 或換 Master Password；懷疑 Recovery Code 外洩時沒有補救辦法，舊備份中的 recovery blob 永遠有效 |
+| 沒有 `osv passwd`、keyring 未實測 | Low | **Medium**（`osv passwd` 已完成） | 使用者只能走復原流程換密碼 |
 | 測試向量由本實作自行產生（issue 01） | Low | **Medium** | 只是回歸測試，沒有跨實作驗證；KDF 組合（HKDF 的 salt 是 Secret Key）是自訂的，應用第二個獨立實作交叉驗證 |
 | 沒有 `mlock`（issue 05） | Low | Low | 文件應明講 `PR_SET_DUMPABLE` 對同 uid 惡意軟體無效（見 F15） |
 | 鎖只在單節點有效（issue 04） | Low | Low | OpenBao 目前沒有 performance replication，Item 的風險不成立；但 `accounts/me` 根本沒有鎖（F7） |

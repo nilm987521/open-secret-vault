@@ -22,6 +22,6 @@ Blocked by: 06
 - 舊 Recovery Code 對新資料無效，新的有效（單元測試）。
 
 限制
-- 復原不更換 Account Key Pair。若舊的 Recovery Code 曾外洩，且攻擊者也曾取得復原前的伺服器資料，他手上有舊的「Recovery 包裝的私鑰」，仍能解出同一把私鑰，進而解開 Vault Key。要真正切斷需要輪替 Account Key Pair 並重新包裝所有 Vault Key，外掛目前沒有更新成員 Vault Key 的端點，留待之後處理。
+- 復原不更換 Account Key Pair。若舊的 Recovery Code 曾外洩，且攻擊者也曾取得復原前的伺服器資料，他手上有舊的「Recovery 包裝的私鑰」，仍能解出同一把私鑰，進而解開 Vault Key。要真正切斷需要輪替 Account Key Pair 並重新包裝所有 Vault Key，外掛目前沒有更新成員 Vault Key 的端點，現在由 `osv rotate` 處理（見 .scratch/security-review-1/design-rotation.md）。
 - 還沒有 `osv passwd`（知道舊密碼時更改密碼）；`account::rekey` 已可直接重用。
 - 其他裝置上存的 Secret Key 會失效，那些裝置的 `osv unlock` 會失敗；改用 `osv unlock --ask-secret-key` 輸入新的 Secret Key 即可（成功後會覆蓋本機存放的舊值）。

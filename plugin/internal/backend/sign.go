@@ -70,8 +70,13 @@ func membersDigest(members map[string]vaultMember) []byte {
 	return sha(m.b)
 }
 
-func vaultMessage(vid string, version int, meta []byte, members map[string]vaultMember, signer string) []byte {
-	return newMessage("vault/v2").str(vid).u64(uint64(version)).bytes(sha(meta)).bytes(membersDigest(members)).str(signer).b
+func vaultMessage(vid string, version int, meta []byte, members map[string]vaultMember, keyHistory []byte, signer string) []byte {
+	return newMessage("vault/v2").str(vid).u64(uint64(version)).bytes(sha(meta)).bytes(membersDigest(members)).bytes(sha(keyHistory)).str(signer).b
+}
+
+// accountRotationMessage 是輪替簽章金鑰時，「舊」金鑰必須簽的內容（表示同意換成新金鑰）。
+func accountRotationMessage(oldSigningKey, accountMsg []byte) []byte {
+	return newMessage("account-rotation/v2").bytes(oldSigningKey).bytes(accountMsg).b
 }
 
 func vaultDeleteMessage(vid string, expectedVersion int, signer string) []byte {

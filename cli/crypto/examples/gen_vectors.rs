@@ -72,13 +72,34 @@ fn main() {
     let (meta, wk1, wk2) = (b(9, 40), b(10, 60), b(11, 60));
     let members = [Member { entity: "entity-2222", role: "reader", wrapped_vault_key: &wk2 }, Member { entity: ent, role: "owner", wrapped_vault_key: &wk1 }];
     let md = sign::members_digest(&members);
-    push("vault", sign::vault_message(vid, 2, &meta, &md, ent), serde_json::json!({
+    let history = b(30, 49);
+    push("vault", sign::vault_message(vid, 2, &meta, &md, &history, ent), serde_json::json!({
         "kind": "vault", "vault_id": vid, "version": 2, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
+        "key_history_hex": hex::encode(&history),
         "members": [
             {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2)},
             {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1)},
         ],
         "members_digest_hex": hex::encode(md),
+    }));
+    push("vault_no_history", sign::vault_message(vid, 1, &meta, &md, &[], ent), serde_json::json!({
+        "kind": "vault", "vault_id": vid, "version": 1, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
+        "key_history_hex": "",
+        "members": [
+            {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2)},
+            {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1)},
+        ],
+        "members_digest_hex": hex::encode(md),
+    }));
+    // 輪替：新金鑰簽帳號訊息，舊金鑰另外簽「同意輪替」。兩個簽章都固定。
+    let old_key = SigningKey::from_seed(&core::array::from_fn::<u8, 32, _>(|i| 0x90 + i as u8)).unwrap();
+    let acct_msg = sign::account_message(&acct);
+    let rot_msg = sign::account_rotation_message(&old_key.verifying_key().to_bytes(), &acct_msg);
+    push("account_rotation", rot_msg.clone(), serde_json::json!({
+        "kind": "account_rotation", "account_message_hex": hex::encode(&acct_msg),
+        "old_signing_public_key_hex": hex::encode(old_key.verifying_key().to_bytes()),
+        // 同一份訊息由舊金鑰簽（同意輪替），新金鑰的簽章在 signature_hex
+        "old_key_signature_hex": hex::encode(old_key.sign(&rot_msg)),
     }));
     push("vault_delete", sign::vault_delete_message(vid, 5, ent), serde_json::json!({
         "kind": "vault_delete", "vault_id": vid, "expected_version": 5, "signer": ent,

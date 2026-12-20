@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
-use osv::{token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
+use osv::{keys::AccountKeys, token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 use std::{path::PathBuf, time::Duration};
@@ -65,6 +65,28 @@ enum Cmd {
         /// 即使本機已存有 Secret Key 也重新輸入（在別的裝置復原過帳號、Secret Key 已更換時使用）
         #[arg(long)]
         ask_secret_key: bool,
+    },
+    /// 輪替金鑰：換新的帳號金鑰、Vault Key、Secret Key 與 Recovery Code，並把所有 Item 重新加密。
+    /// 懷疑 Recovery Code、Secret Key 或金鑰外洩時使用。舊的歷史版本仍可讀。
+    Rotate {
+        /// 新 Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
+        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        kit_path: PathBuf,
+        /// 新 Recovery Code 的輸出路徑
+        #[arg(long, default_value = "osv-recovery-code.txt")]
+        recovery_path: PathBuf,
+        /// 接續上一次中斷的輪替（會要求輸入新的 Recovery Code）
+        #[arg(long)]
+        resume: bool,
+        /// 從標準輸入讀取：Master Password；本機沒有 Secret Key 時讀第二行；--resume 時再讀 Recovery Code
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// 更換 Master Password。Secret Key 與 Recovery Code 不變，其他裝置只需輸入新密碼
+    Passwd {
+        /// 從標準輸入讀取：舊密碼、新密碼（兩行）；本機沒有 Secret Key 時再讀第三行
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// 以 OIDC（例如 Google）登入 OpenBao；印出網址，可在任何瀏覽器完成
     Login,
@@ -253,6 +275,8 @@ fn main() -> Result<()> {
         }
         Cmd::Register { kit_path, recovery_path, password_stdin } => register(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, password_stdin),
         Cmd::Recover { kit_path, recovery_path, stdin } => recover(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, stdin),
+        Cmd::Rotate { kit_path, recovery_path, resume, password_stdin } => rotate(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, resume, password_stdin),
+        Cmd::Passwd { password_stdin } => passwd(&cfg, &socket, password_stdin),
         Cmd::Unlock { password_stdin, ask_secret_key } => unlock(&cfg, &socket, password_stdin, ask_secret_key),
         Cmd::Read { reference, no_newline } => {
             let r: Reference = reference.parse()?;
@@ -452,6 +476,119 @@ fn register(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, password_st
     Ok(())
 }
 
+fn rotate(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, resume: bool, from_stdin: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
+    let Some(stored) = api.get_account()? else {
+        bail!("no Account on {}; run `osv register` first", cfg.address);
+    };
+    let store = keystore::default_store();
+    let pw = prompt_password("Master Password: ", from_stdin)?;
+    let secret_key = match store.get(&cfg.profile())? {
+        Some((k, _)) => k,
+        None => prompt_password("Secret Key (not stored on this device): ", from_stdin)?,
+    };
+    let keys = account::unlock(&stored.envelope, stored.version, &pw, secret_key.trim())?;
+    remember_account(cfg, stored.version, &stored.envelope)?;
+
+    // 目前的 Account 狀態：(Envelope, 版本, 金鑰, Secret Key, Recovery Code)
+    let (envelope, version, keys, secret_key, recovery_code) = if resume {
+        if !keys.rotation_pending() {
+            bail!("there is no unfinished rotation to resume");
+        }
+        let rc = prompt_password("Recovery Code (the new one from the last rotation): ", from_stdin)?;
+        (stored.envelope, stored.version, keys, secret_key, rc)
+    } else {
+        if keys.rotation_pending() {
+            bail!("a previous rotation did not finish; run `osv rotate --resume` first");
+        }
+        let new_keys = keys.rotate()?;
+        let reg = account::rotate(&keys, new_keys, &pw, KdfParams::default(), stored.version + 1)?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        // 先把新的 Secret Key 與 Recovery Code 寫成檔案，再讓伺服器接受（與復原相同的理由）。
+        sheets.write(cfg, secs, &reg)?;
+        match api.put_account_settled(&reg.envelope, Some(stored.version)) {
+            Settled::Accepted => {}
+            Settled::NotApplied(e) => {
+                sheets.remove();
+                return Err(e.context("rotation failed; nothing was changed"));
+            }
+            Settled::Unknown(e) => return Err(unknown_outcome(e, sheets, "rotation")),
+        }
+        // 從這一刻起舊的金鑰、Secret Key 與 Recovery Code 都已失效。
+        warn_if_file(store.set(&cfg.profile(), &reg.secret_key).context("the new Secret Key could not be stored locally; it is in the new Emergency Kit")?);
+        let client = Client::new(socket.to_path_buf());
+        client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
+        client.set(session::AGENT_KEY, &reg.keys.to_bundle())?;
+        remember_account(cfg, stored.version + 1, &reg.envelope)?;
+        println!("New keys are in effect. The old Secret Key and Recovery Code no longer work.");
+        println!("New Emergency Kit (Secret Key) written to {}", sheets.kit.display());
+        println!("New Recovery Code written to {}", sheets.recovery.display());
+        println!("Print both or move them offline, then delete the files, and keep them in different places.");
+        let (reg_keys, sk, rc) = (reg.keys, reg.secret_key, reg.recovery_code);
+        (reg.envelope, stored.version + 1, reg_keys, Zeroizing::new(sk.to_string()), Zeroizing::new(rc.to_string()))
+    };
+
+    // 搬移：每個 Vault 換新的 Vault Key，每個存活的 Item 用它重新加密。
+    let session_keys = AccountKeys::from_bundle(&keys.to_bundle())?;
+    let moved = Session::with(Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string()), session_keys, seen_state(cfg)?)
+        .and_then(|s| s.rotate_all());
+    let (vaults, items) = match moved {
+        Ok(n) => n,
+        Err(e) => return Err(e.context("the keys were rotated, but moving your data did not finish. Nothing is lost: run `osv rotate --resume` to continue")),
+    };
+
+    // 收尾：丟掉舊的加密私鑰。
+    let (done, clean) = account::finish_rotation(&envelope, version, &pw, secret_key.trim(), recovery_code.trim())?;
+    match api.put_account_settled(&done, Some(version)) {
+        Settled::Accepted => {}
+        Settled::NotApplied(e) => return Err(e.context("your data was moved, but the final step failed. Run `osv rotate --resume` to finish")),
+        Settled::Unknown(e) => return Err(e.context("your data was moved, but the final step's outcome is unknown. Run `osv lock`, `osv unlock`, then `osv rotate --resume` if it reports an unfinished rotation")),
+    }
+    let client = Client::new(socket.to_path_buf());
+    client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
+    client.set(session::AGENT_KEY, &clean.to_bundle())?;
+    remember_account(cfg, version + 1, &done)?;
+    println!("Rotation complete: {vaults} vault(s) moved to new keys, {items} item(s) re-encrypted. Older versions stay readable.");
+    println!("Other devices: run `osv lock`, then `osv unlock --ask-secret-key` with the new Secret Key.");
+    Ok(())
+}
+
+fn passwd(cfg: &Config, socket: &std::path::Path, from_stdin: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
+    let Some(stored) = api.get_account()? else {
+        bail!("no Account on {}; run `osv register` first", cfg.address);
+    };
+    let store = keystore::default_store();
+    let old = prompt_password("Current Master Password: ", from_stdin)?;
+    let secret_key = match store.get(&cfg.profile())? {
+        Some((k, _)) => k,
+        None => prompt_password("Secret Key (not stored on this device): ", from_stdin)?,
+    };
+    // 先用舊密碼解開：證明你知道它，也取得要重新加密的金鑰。
+    let keys = account::unlock(&stored.envelope, stored.version, &old, secret_key.trim())?;
+    remember_account(cfg, stored.version, &stored.envelope)?;
+
+    let new = prompt_password("New Master Password: ", from_stdin)?;
+    account::check_password(&new)?;
+    if !from_stdin {
+        let again = prompt_password("Repeat New Master Password: ", false)?;
+        if *new != *again {
+            bail!("passwords do not match");
+        }
+    }
+    let envelope = account::change_password(&stored.envelope, &keys, secret_key.trim(), &new, KdfParams::default(), stored.version + 1)?;
+    match api.put_account_settled(&envelope, Some(stored.version)) {
+        Settled::Accepted => {}
+        Settled::NotApplied(e) => return Err(e.context("the password was not changed")),
+        Settled::Unknown(e) => {
+            return Err(e.context("the connection failed and OSV cannot tell whether the password was changed. Try unlocking with the new password first, then the old one"));
+        }
+    }
+    remember_account(cfg, stored.version + 1, &envelope)?;
+    println!("Master Password changed. Your Secret Key and Recovery Code are unchanged; other devices only need the new password.");
+    Ok(())
+}
+
 fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secret_key: bool) -> Result<()> {
     let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     let Some(stored) = api.get_account()? else {
@@ -478,7 +615,7 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
     }
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    client.set(session::AGENT_KEY, &*keys.to_bundle())?;
+    client.set(session::AGENT_KEY, &keys.to_bundle())?;
     println!("unlocked");
     Ok(())
 }
@@ -687,7 +824,7 @@ fn recover(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, from_stdin: 
 
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    client.set(session::AGENT_KEY, &*reg.keys.to_bundle())?;
+    client.set(session::AGENT_KEY, &reg.keys.to_bundle())?;
     remember_account(cfg, stored.version + 1, &reg.envelope)?;
 
     println!("Account recovered. Your Master Password, Secret Key and Recovery Code were all replaced; the old ones no longer work.");

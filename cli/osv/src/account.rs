@@ -2,7 +2,7 @@
 //! 這裡全是純函式，不碰網路與檔案。伺服器永遠只看到下面的 `AccountEnvelope`。
 //! Envelope 帶有簽章（ADR-0004）：只有 token 的人無法偽造或覆寫它。
 
-use crate::keys::{AccountKeys, BUNDLE_LEN};
+use crate::keys::AccountKeys;
 use anyhow::{Result, bail};
 use crypto::{
     aead, codes,
@@ -39,6 +39,9 @@ pub struct AccountEnvelope {
     pub kdf_parallelism: u32,
     #[serde(default)]
     pub signature: String,
+    /// 輪替簽章金鑰時，舊金鑰對「同意輪替」訊息的簽章；一般更新沒有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_signature: Option<String>,
 }
 
 /// 註冊的結果。`secret_key` 與 `recovery_code` 只存在於本機，要交給使用者保管。
@@ -115,7 +118,10 @@ fn sign_envelope(e: &mut AccountEnvelope, version: u64, keys: &AccountKeys) -> R
 pub fn verify(e: &AccountEnvelope, version: u64, trusted: &VerifyingKey) -> Result<()> {
     let forged = || anyhow::anyhow!("account data has an invalid signature; the server may have tampered with it");
     if decode(&e.signing_public_key, "signing key")? != trusted.to_bytes() {
-        return Err(forged());
+        bail!(
+            "the account keys on the server are not the ones this device holds. If you rotated your keys on another device, \
+             run `osv lock` and `osv unlock` here; otherwise the server may have replaced your account"
+        );
     }
     trusted.verify(&message(e, version)?, &decode(&e.signature, "signature")?).map_err(|_| forged())
 }
@@ -144,8 +150,8 @@ fn seal_account(keys: AccountKeys, master_password: &str, params: KdfParams, ver
     let spk = keys.verifying_key().to_bytes();
     let bundle = keys.to_bundle();
 
-    let encrypted = aead::encrypt(&unlock_key, &aad_unlock(&pk, &spk), &*bundle)?;
-    let recovery = aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &*bundle)?;
+    let encrypted = aead::encrypt(&unlock_key, &aad_unlock(&pk, &spk), &bundle)?;
+    let recovery = aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &bundle)?;
 
     let mut envelope = AccountEnvelope {
         schema_version: SCHEMA_VERSION,
@@ -158,9 +164,71 @@ fn seal_account(keys: AccountKeys, master_password: &str, params: KdfParams, ver
         kdf_iterations: params.iterations,
         kdf_parallelism: params.parallelism,
         signature: String::new(),
+        rotation_signature: None,
     };
     sign_envelope(&mut envelope, version, &keys)?;
     Ok(Registration { envelope, keys, secret_key: Zeroizing::new(secret_key), recovery_code: Zeroizing::new(recovery_code) })
+}
+
+/// 更換 Master Password：用新密碼（與同一個 Secret Key）重新加密同一組金鑰，換新的 salt。
+/// Secret Key、Recovery Code 與金鑰本身都不變，所以其他裝置只需要輸入新密碼，Vault Key 也不必重新包裝。
+/// 呼叫端必須已用舊密碼成功解鎖，才拿得到 `keys`。`new_version` 是更新後的版本號。
+pub fn change_password(e: &AccountEnvelope, keys: &AccountKeys, secret_key: &str, new_master_password: &str, params: KdfParams, new_version: u64) -> Result<AccountEnvelope> {
+    check_password(new_master_password)?;
+    let sk_raw = Zeroizing::new(codes::parse_secret_key(secret_key).map_err(|_| anyhow::anyhow!("malformed Secret Key"))?);
+    let salt = kdf::random_salt()?;
+    let unlock_key = kdf::derive_account_unlock_key(&password_bytes(new_master_password), &*sk_raw, &salt, params)?;
+    let (pk, spk) = (keys.public_key().to_bytes(), keys.verifying_key().to_bytes());
+    let mut n = e.clone();
+    n.encrypted_private_key = BASE64.encode(&aead::encrypt(&unlock_key, &aad_unlock(&pk, &spk), &keys.to_bundle())?);
+    n.kdf_salt = BASE64.encode(&salt);
+    n.kdf_memory_kib = params.memory_kib;
+    n.kdf_iterations = params.iterations;
+    n.kdf_parallelism = params.parallelism;
+    sign_envelope(&mut n, new_version, keys)?;
+    Ok(n)
+}
+
+/// 金鑰輪替的第一步：換一組全新的金鑰（`new_keys` 由 `AccountKeys::rotate` 產生，帶著歷史與舊的加密私鑰），
+/// 同時換新的 Secret Key 與 Recovery Code。Envelope 由新金鑰簽，另由**舊**簽章金鑰簽「同意輪替」，
+/// 外掛兩個都驗過才接受。`master_password` 沿用，要換請另外用 `osv passwd`。
+pub fn rotate(old: &AccountKeys, new_keys: AccountKeys, master_password: &str, params: KdfParams, new_version: u64) -> Result<Registration> {
+    let mut reg = seal_account(new_keys, master_password, params, new_version)?;
+    let msg = message(&reg.envelope, new_version)?;
+    let consent = sign::account_rotation_message(&old.verifying_key().to_bytes(), &msg);
+    reg.envelope.rotation_signature = Some(BASE64.encode(&old.signing.sign(&consent)));
+    Ok(reg)
+}
+
+/// 金鑰輪替的最後一步：所有 Vault 都搬移完成後，把舊的加密私鑰從兩個加密區塊中移除。
+/// 需要目前的 Master Password、Secret Key 與 Recovery Code（兩個區塊都要重新加密）。
+pub fn finish_rotation(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, recovery_code: &str) -> Result<(AccountEnvelope, AccountKeys)> {
+    validate_kdf_params(&params_of(e))?;
+    finish_rotation_unchecked(e, version, master_password, secret_key, recovery_code)
+}
+
+#[doc(hidden)]
+pub fn finish_rotation_unchecked(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, recovery_code: &str) -> Result<(AccountEnvelope, AccountKeys)> {
+    let params = params_of(e);
+    // 憑證必須先能解開「現在」的兩個區塊：避免輸入錯誤的 Recovery Code 之後，把一個永遠解不開的復原區塊寫上伺服器。
+    let keys = unlock_with_params(e, version, master_password, secret_key, params)?;
+    unlock_with_recovery(e, version, recovery_code)?;
+    let new_version = version + 1;
+    let clean = keys.without_legacy()?;
+    let sk_raw = Zeroizing::new(codes::parse_secret_key(secret_key).map_err(|_| anyhow::anyhow!("malformed Secret Key"))?);
+    let rc_raw = Zeroizing::new(codes::parse_recovery_code(recovery_code).map_err(|_| anyhow::anyhow!("malformed Recovery Code"))?);
+    let salt: [u8; kdf::SALT_LEN] = decode(&e.kdf_salt, "salt")?.try_into().map_err(|_| anyhow::anyhow!("account data is corrupt: salt"))?;
+    let unlock_key = kdf::derive_account_unlock_key(&password_bytes(master_password), &*sk_raw, &salt, params)?;
+    let (pk, spk) = (clean.public_key().to_bytes(), clean.verifying_key().to_bytes());
+    let mut n = e.clone();
+    n.encrypted_private_key = BASE64.encode(&aead::encrypt(&unlock_key, &aad_unlock(&pk, &spk), &clean.to_bundle())?);
+    n.recovery_wrapped_private_key = BASE64.encode(&aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &clean.to_bundle())?);
+    n.rotation_signature = None;
+    sign_envelope(&mut n, new_version, &clean)?;
+    // 新舊兩個區塊都必須能用給定的憑證解開，否則使用者會被鎖死：寫出之前先自我驗證。
+    unlock_with_params(&n, new_version, master_password, secret_key, params)?;
+    unlock_with_recovery(&n, new_version, recovery_code)?;
+    Ok((n, clean))
 }
 
 /// 以 Master Password 與 Secret Key 解開金鑰。密碼或 Secret Key 錯誤時，錯誤訊息不區分是哪一個。
@@ -203,9 +271,6 @@ pub fn unlock_with_recovery(e: &AccountEnvelope, version: u64, recovery_code: &s
 /// 解出的金鑰必須與伺服器宣稱的兩把公鑰相符，且 Envelope 的簽章必須由自己的簽章金鑰簽出，
 /// 否則視為資料被竄改或回滾。
 fn finish(e: &AccountEnvelope, version: u64, plain: &[u8]) -> Result<AccountKeys> {
-    if plain.len() != BUNDLE_LEN {
-        bail!("account data is corrupt: key bundle");
-    }
     let keys = AccountKeys::from_bundle(plain).map_err(|_| anyhow::anyhow!("account data is corrupt: private key"))?;
     if BASE64.encode(&keys.public_key().to_bytes()) != e.public_key {
         bail!("account data is inconsistent (public key mismatch)");
@@ -399,5 +464,100 @@ mod tests {
         assert!(unlock_unchecked(&r.envelope, 1, halfwidth, &r.secret_key).is_ok(), "full-width and half-width must match");
         // 真正不同的密碼仍然不同
         assert!(unlock_unchecked(&r.envelope, 1, "PASSWORD-12346", &r.secret_key).is_err());
+    }
+
+    // ---- osv passwd ----
+
+    #[test]
+    fn changing_the_password_keeps_everything_else() {
+        let old = register(PW, fast()).unwrap();
+        let new_pw = "my brand new master password";
+        let changed = change_password(&old.envelope, &old.keys, &old.secret_key, new_pw, fast(), 2).unwrap();
+
+        // 新密碼＋同一個 Secret Key 解得開，得到同一組金鑰；舊密碼不行
+        let k = unlock_unchecked(&changed, 2, new_pw, &old.secret_key).unwrap();
+        assert_eq!(*k.to_bundle(), *old.keys.to_bundle());
+        assert!(unlock_unchecked(&changed, 2, PW, &old.secret_key).is_err(), "old password must stop working");
+        // Recovery Code 與公鑰都沒變，仍然有效
+        assert_eq!(changed.recovery_wrapped_private_key, old.envelope.recovery_wrapped_private_key);
+        assert_eq!(changed.public_key, old.envelope.public_key);
+        assert_eq!(changed.signing_public_key, old.envelope.signing_public_key);
+        assert_eq!(*unlock_with_recovery(&changed, 2, &old.recovery_code).unwrap().to_bundle(), *old.keys.to_bundle());
+        // 換了新 salt，並且簽章對應新版本（舊版本號的簽章不能重放）
+        assert_ne!(changed.kdf_salt, old.envelope.kdf_salt);
+        assert!(verify(&changed, 2, &old.keys.verifying_key()).is_ok());
+        assert!(verify(&changed, 1, &old.keys.verifying_key()).is_err());
+    }
+
+    #[test]
+    fn changing_the_password_enforces_the_policy() {
+        let r = register(PW, fast()).unwrap();
+        assert!(change_password(&r.envelope, &r.keys, &r.secret_key, "short", fast(), 2).is_err());
+        assert!(change_password(&r.envelope, &r.keys, "not a secret key", "long enough password", fast(), 2).is_err());
+    }
+
+    // ---- 金鑰輪替 ----
+
+    #[test]
+    fn rotation_replaces_every_credential_and_keeps_history() {
+        let old = register(PW, fast()).unwrap();
+        let new_keys = old.keys.rotate().unwrap();
+        let new_pw_same = PW;
+        let r = rotate(&old.keys, new_keys, new_pw_same, fast(), 2).unwrap();
+
+        // 全新的 Secret Key、Recovery Code、salt 與兩把金鑰
+        assert_ne!(*r.secret_key, *old.secret_key);
+        assert_ne!(*r.recovery_code, *old.recovery_code);
+        assert_ne!(r.envelope.public_key, old.envelope.public_key);
+        assert_ne!(r.envelope.signing_public_key, old.envelope.signing_public_key);
+        // 新憑證解得開，並帶著歷史（舊簽章公鑰＋舊加密私鑰，直到搬移完成）
+        let k = unlock_unchecked(&r.envelope, 2, PW, &r.secret_key).unwrap();
+        assert!(k.rotation_pending() && k.history.len() == 1);
+        assert_eq!(k.history[0].verifying.to_bytes(), old.keys.verifying_key().to_bytes());
+        // 舊的 Secret Key 與舊的 Recovery Code 對新資料全部失效
+        assert!(unlock_unchecked(&r.envelope, 2, PW, &old.secret_key).is_err());
+        assert!(unlock_with_recovery(&r.envelope, 2, &old.recovery_code).is_err());
+        // 輪替簽章存在，且由舊金鑰簽「同意輪替」（不是一般的帳號簽章）
+        let rot = BASE64.decode(r.envelope.rotation_signature.as_ref().unwrap().as_bytes()).unwrap();
+        let msg = message(&r.envelope, 2).unwrap();
+        let consent = sign::account_rotation_message(&old.keys.verifying_key().to_bytes(), &msg);
+        assert!(old.keys.verifying_key().verify(&consent, &rot).is_ok());
+        assert!(old.keys.verifying_key().verify(&msg, &rot).is_err());
+        // 新金鑰簽帳號訊息
+        assert!(verify(&r.envelope, 2, &k.verifying_key()).is_ok());
+    }
+
+    #[test]
+    fn finishing_rotation_drops_the_legacy_keys_but_everything_still_unlocks() {
+        let old = register(PW, fast()).unwrap();
+        let r = rotate(&old.keys, old.keys.rotate().unwrap(), PW, fast(), 2).unwrap();
+        let pending = unlock_unchecked(&r.envelope, 2, PW, &r.secret_key).unwrap();
+        assert!(pending.rotation_pending());
+
+        let (done_env, done_keys) = finish_rotation_unchecked(&r.envelope, 2, PW, &r.secret_key, &r.recovery_code).unwrap();
+        assert!(!done_keys.rotation_pending());
+        assert!(done_env.rotation_signature.is_none());
+        // 兩個區塊都解得開，且都不再含舊的加密私鑰；Secret Key 與 Recovery Code 沿用
+        for k in [unlock_unchecked(&done_env, 3, PW, &r.secret_key).unwrap(), unlock_with_recovery(&done_env, 3, &r.recovery_code).unwrap()] {
+            assert!(!k.rotation_pending());
+            assert_eq!(k.history.len(), 1, "the historical signing key is kept to verify old versions");
+            assert_eq!(k.encryption_candidates().count(), 1);
+        }
+        // 版本 2 的簽章不能當成版本 3
+        assert!(unlock_unchecked(&done_env, 2, PW, &r.secret_key).is_err());
+        // 輸入錯誤的憑證會在寫出前被擋下，不會產生一份解不開的 Account
+        let (other_rc, _) = codes::generate_recovery_code().unwrap();
+        let (other_sk, _) = codes::generate_secret_key().unwrap();
+        assert!(finish_rotation_unchecked(&r.envelope, 2, PW, &r.secret_key, &other_rc).is_err(), "wrong recovery code");
+        assert!(finish_rotation_unchecked(&r.envelope, 2, PW, &other_sk, &r.recovery_code).is_err(), "wrong secret key");
+        assert!(finish_rotation_unchecked(&r.envelope, 2, "another long password", &r.secret_key, &r.recovery_code).is_err(), "wrong password");
+    }
+
+    #[test]
+    fn a_device_with_old_keys_gets_a_helpful_error() {
+        let old = register(PW, fast()).unwrap();
+        let r = rotate(&old.keys, old.keys.rotate().unwrap(), PW, fast(), 2).unwrap();
+        let e = verify(&r.envelope, 2, &old.keys.verifying_key()).unwrap_err().to_string();
+        assert!(e.contains("osv unlock"), "{e}");
     }
 }

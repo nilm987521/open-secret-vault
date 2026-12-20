@@ -28,7 +28,13 @@ pub struct Session {
 pub struct VaultInfo {
     pub id: String,
     pub meta: VaultMeta,
+    /// 目前的 Vault Key：新寫入的內容用它加密。
     pub key: SymmetricKey,
+    /// 輪替前的 Vault Key（新到舊），讀歷史版本用。
+    pub older: Vec<SymmetricKey>,
+    /// 輪替尚未搬移到這個 Vault。
+    pub needs_rotation: bool,
+    pub version: u64,
 }
 
 pub struct ItemInfo {
@@ -76,9 +82,13 @@ impl Session {
 
     fn open_vault(&self, id: &str) -> Result<Option<VaultInfo>> {
         let Some(r) = self.api.get_vault(id)? else { return Ok(None) };
-        let (key, meta, hash) = vault::open(&self.keys, &self.entity, id, &r)?;
-        self.seen.borrow_mut().observe_vault(id, r.version, &hash)?;
-        Ok(Some(VaultInfo { id: id.into(), meta, key }))
+        let o = vault::open(&self.keys, &self.entity, id, &r)?;
+        // 輪替前簽的紀錄只在輪替進行中被接受；完成後，洩漏的舊簽章金鑰不能再被用來偽造 Vault。
+        if o.generation != 0 && !self.keys.rotation_pending() {
+            bail!("vault {id}: signed with a retired key");
+        }
+        self.seen.borrow_mut().observe_vault(id, o.version, &o.hash)?;
+        Ok(Some(VaultInfo { id: id.into(), meta: o.meta, key: o.key, older: o.older, needs_rotation: o.needs_rotation, version: o.version }))
     }
 
     pub fn vaults(&self) -> Result<Vec<VaultInfo>> {
@@ -122,26 +132,50 @@ impl Session {
     // ---- Item ----
 
     /// 驗證伺服器回傳的版本（簽章、簽署者、版本號、刪除旗標都在簽章內），記入 Seen-state 後才解密。
-    /// 回傳 (簽章訊息的雜湊, Item)；刪除標記沒有內容。
-    fn verify_item(&self, v: &VaultInfo, id: &str, rec: &ItemRecord, latest: bool) -> Result<([u8; 32], Option<Item>)> {
+    /// `latest`：這是「最新版本」。`strict`：簽章必須出自目前的金鑰（輪替完成後，最新版本與刪除標記都要求如此）。
+    /// 回傳 (簽章訊息的雜湊, Item, 簽章金鑰世代)；刪除標記沒有內容。
+    fn verify_item(&self, v: &VaultInfo, id: &str, rec: &ItemRecord, latest: bool, strict: bool) -> Result<([u8; 32], Option<Item>, usize)> {
         let bad = |what: &str| anyhow::anyhow!("item {id} version {}: {what}", rec.version);
         let prev: [u8; 32] = rec.prev_hash.as_slice().try_into().map_err(|_| bad("malformed prev_hash"))?;
         let msg = sign::item_message(&v.id, id, rec.version, &prev, &rec.envelope, rec.deleted, &rec.signer);
-        self.keys.verifying_key().verify(&msg, &rec.signature).map_err(|_| bad("invalid signature; the server may have forged or altered it"))?;
+        let generation = std::iter::once(self.keys.verifying_key())
+            .chain(self.keys.history.iter().map(|h| h.verifying.clone()))
+            .position(|k| k.verify(&msg, &rec.signature).is_ok())
+            .ok_or_else(|| bad("invalid signature; the server may have forged or altered it"))?;
+        if strict && generation != 0 {
+            return Err(bad("signed with a retired key; after a key rotation the latest version must be signed by the current key"));
+        }
         if rec.signer != self.entity {
             return Err(bad("signed under a different identity"));
         }
         let hash = sign::record_hash(&msg);
         self.seen.borrow_mut().observe_item(&v.id, id, rec.version, &hash, rec.deleted, latest)?;
         if rec.deleted {
-            return Ok((hash, None));
+            return Ok((hash, None, generation));
         }
-        let item = item::open(&v.key, &v.id, id, rec.version, &rec.envelope)?;
-        Ok((hash, Some(item)))
+        let item = self.open_envelope(v, id, rec.version, &rec.envelope)?.0;
+        Ok((hash, Some(item), generation))
+    }
+
+    /// 依序用目前與歷史的 Vault Key 解密。回傳 (Item, 是否用了舊 Vault Key)。
+    fn open_envelope(&self, v: &VaultInfo, id: &str, version: u64, env: &[u8]) -> Result<(Item, bool)> {
+        let mut last = None;
+        for (i, k) in std::iter::once(&v.key).chain(v.older.iter()).enumerate() {
+            match item::open(k, &v.id, id, version, env) {
+                Ok(it) => return Ok((it, i != 0)),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("at least the current key was tried"))
+    }
+
+    /// 輪替完成後，最新版本與刪除標記必須由目前的金鑰簽署。
+    fn strict(&self) -> bool {
+        !self.keys.rotation_pending()
     }
 
     fn decode_latest(&self, v: &VaultInfo, id: &str, rec: &ItemRecord) -> Result<ItemInfo> {
-        let (hash, item) = self.verify_item(v, id, rec, true)?;
+        let (hash, item, _) = self.verify_item(v, id, rec, true, self.strict())?;
         let item = item.with_context(|| format!("item {id} is deleted"))?;
         Ok(ItemInfo { id: id.into(), version: rec.version, item, hash })
     }
@@ -171,7 +205,7 @@ impl Session {
         let mut n = seen_version + 1;
         loop {
             let Some(rec) = self.api.get_item(&v.id, id, Some(n))? else { break };
-            let (_, item) = self.verify_item(v, id, &rec, false)?;
+            let (_, item, _) = self.verify_item(v, id, &rec, false, self.strict())?;
             if item.is_none() {
                 return Ok(()); // 簽章有效的刪除標記，已記入 Seen-state
             }
@@ -190,7 +224,7 @@ impl Session {
     /// 讀取指定版本（含歷史）。
     pub fn item_version(&self, v: &VaultInfo, id: &str, version: u64) -> Result<Option<ItemInfo>> {
         let Some(rec) = self.api.get_item(&v.id, id, Some(version))? else { return Ok(None) };
-        let (hash, item) = self.verify_item(v, id, &rec, false)?;
+        let (hash, item, _) = self.verify_item(v, id, &rec, false, false)?;
         Ok(item.map(|item| ItemInfo { id: id.into(), version: rec.version, item, hash }))
     }
 
@@ -200,15 +234,21 @@ impl Session {
         let mut versions = 0;
         for s in &ids {
             let mut prev = NO_PREV;
+            let mut oldest_seen = usize::MAX;
             for n in 1.. {
                 let Some(rec) = self.api.get_item(&v.id, &s.id, Some(n))? else {
                     if n == 1 { bail!("item {} has no versions", s.id) }
                     break;
                 };
-                let hash = self.verify_item(v, &s.id, &rec, false)?.0;
+                let (hash, _, generation) = self.verify_item(v, &s.id, &rec, false, false)?;
                 if rec.prev_hash != prev {
                     bail!("item {} version {n}: the hash chain is broken", s.id);
                 }
+                // 簽章世代只能往新的方向走：輪替之後不能再出現舊金鑰簽的版本
+                if oldest_seen != usize::MAX && generation > oldest_seen {
+                    bail!("item {} version {n}: signed with an older key than the version before it", s.id);
+                }
+                oldest_seen = generation;
                 prev = hash;
                 versions += 1;
             }
@@ -257,6 +297,42 @@ impl Session {
             }
         }
         bail!("could not save: the item keeps changing elsewhere")
+    }
+
+    /// 金鑰輪替的搬移步驟：把每個 Vault 換成新的 Vault Key，並把存活 Item 的最新版本用它重新加密成新版本。
+    /// 可以重複執行（中斷後續做）：已經在目前金鑰底下的 Vault 與 Item 會被略過。
+    /// 回傳 (搬移的 Vault 數, 重新加密的 Item 數)。
+    pub fn rotate_all(&self) -> Result<(usize, usize)> {
+        if !self.keys.rotation_pending() {
+            return Ok((0, 0));
+        }
+        let (mut vaults, mut items) = (0, 0);
+        for id in self.api.list_vaults()? {
+            let rec = self.api.get_vault(&id)?.with_context(|| format!("vault {id} disappeared during rotation"))?;
+            let opened = vault::open(&self.keys, &self.entity, &id, &rec)?;
+            if opened.needs_rotation {
+                let next = vault::rotate(&self.keys, &self.entity, &id, &opened)?;
+                self.api.update_vault(&id, &next)?;
+                self.seen.borrow_mut().observe_vault(&id, next.version, &sign::sha256(&next.message(&id)))?;
+                vaults += 1;
+            }
+            let v = self.open_vault(&id)?.with_context(|| format!("vault {id} disappeared during rotation"))?;
+            for s in self.api.list_items(&v.id)? {
+                let Some(rec) = self.api.get_item(&v.id, &s.id, None)? else { continue };
+                let (hash, item, _) = self.verify_item(&v, &s.id, &rec, true, false)?;
+                let Some(item) = item else { continue };
+                // 已經在目前的 Vault Key 底下就不必動
+                if item::open(&v.key, &v.id, &s.id, rec.version, &rec.envelope).is_ok() {
+                    continue;
+                }
+                let env = item::seal(&v.key, &v.id, &s.id, rec.version + 1, &item)?;
+                let msg = sign::item_message(&v.id, &s.id, rec.version + 1, &hash, &env, false, &self.entity);
+                let n = self.api.put_item(&v.id, &s.id, &env, Some(rec.version), &hash, &self.keys.signing.sign(&msg))?;
+                self.seen.borrow_mut().observe_item(&v.id, &s.id, n, &sign::record_hash(&msg), false, true)?;
+                items += 1;
+            }
+        }
+        Ok((vaults, items))
     }
 
     pub fn delete_item(&self, v: &VaultInfo, info: &ItemInfo) -> Result<()> {

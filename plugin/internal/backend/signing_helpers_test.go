@@ -123,9 +123,9 @@ func autosign(t *testing.T, b logical.Backend, s logical.Storage, op logical.Ope
 			meta := dec(t, data["encrypted_metadata"])
 			if !exists {
 				members := map[string]vaultMember{ent: {Role: "owner", WrappedVaultKey: dec(t, data["wrapped_vault_key"])}}
-				data["signature"] = sigB64(key, vaultMessage(id, 1, meta, members, ent))
+				data["signature"] = sigB64(key, vaultMessage(id, 1, meta, members, nil, ent))
 			} else {
-				data["signature"] = sigB64(key, vaultMessage(id, intOf(data["expected_version"])+1, meta, v.Members, ent))
+				data["signature"] = sigB64(key, vaultMessage(id, intOf(data["expected_version"])+1, meta, v.Members, v.KeyHistory, ent))
 			}
 		}
 		return

@@ -19,6 +19,7 @@ type vault struct {
 	Version     int                    `json:"version"`
 	Metadata    []byte                 `json:"encrypted_metadata"`
 	Members     map[string]vaultMember `json:"members"`
+	KeyHistory  []byte                 `json:"key_history,omitempty"` // 舊 Vault Key，以目前的 Vault Key 加密
 	Signer      string                 `json:"signer"`
 	Signature   []byte                 `json:"signature"`
 	CreatedTime time.Time              `json:"created_time"`
@@ -62,6 +63,7 @@ func (b *osvBackend) pathVault() *framework.Path {
 			"encrypted_metadata": {Type: framework.TypeString, Description: "以 Vault Key 加密的 Vault 名稱等資料（base64）。"},
 			"wrapped_vault_key":  {Type: framework.TypeString, Description: "以建立者公鑰包裝的 Vault Key（base64）；僅建立時使用。"},
 			"expected_version":   {Type: framework.TypeInt, Description: "更新或刪除時必填，必須等於目前的 version。"},
+			"key_history":        {Type: framework.TypeString, Description: "以目前 Vault Key 加密的舊 Vault Key 清單（base64）；輪替時使用。"},
 			"signature":          signatureField,
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
@@ -140,7 +142,7 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 			CreatedTime: now,
 			UpdatedTime: now,
 		}
-		if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, ent)); err != nil {
+		if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, v.KeyHistory, ent)); err != nil {
 			return nil, err
 		}
 		if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
@@ -167,9 +169,25 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		return nil, conflict("version conflict: current version is %d", v.Version)
 	}
 	v.Metadata = meta
+	// 輪替：換掉自己的包裝金鑰，並附上舊 Vault Key 的歷史。兩者都在簽章內。
+	if _, rotating := d.GetOk("wrapped_vault_key"); rotating {
+		wk, err := decodeB64(d, "wrapped_vault_key", maxBlobLen)
+		if err != nil {
+			return badRequest(err.Error())
+		}
+		m.WrappedVaultKey = wk
+		v.Members[ent] = m
+	}
+	if _, has := d.GetOk("key_history"); has {
+		kh, err := decodeB64(d, "key_history", maxVaultMetaLen)
+		if err != nil {
+			return badRequest(err.Error())
+		}
+		v.KeyHistory = kh
+	}
 	v.Version++
 	v.Signer = ent
-	if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, ent)); err != nil {
+	if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, v.KeyHistory, ent)); err != nil {
 		return nil, err
 	}
 	v.UpdatedTime = now
@@ -239,6 +257,7 @@ func vaultResponse(v *vault, ent string) *logical.Response {
 	return &logical.Response{Data: map[string]interface{}{
 		"members":            members,
 		"signer":             v.Signer,
+		"key_history":        base64.StdEncoding.EncodeToString(v.KeyHistory),
 		"signature":          base64.StdEncoding.EncodeToString(v.Signature),
 		"version":            v.Version,
 		"encrypted_metadata": base64.StdEncoding.EncodeToString(v.Metadata),

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -28,6 +29,7 @@ type account struct {
 	PublicKey        []byte    `json:"public_key"`
 	SigningPublicKey []byte    `json:"signing_public_key"`
 	Signature        []byte    `json:"signature"`
+	RotationSig      []byte    `json:"rotation_signature,omitempty"`
 	EncryptedPrivKey []byte    `json:"encrypted_private_key"`
 	RecoveryPrivKey  []byte    `json:"recovery_wrapped_private_key"`
 	KDFSalt          []byte    `json:"kdf_salt"`
@@ -46,6 +48,7 @@ func (b *osvBackend) pathAccounts() *framework.Path {
 			"public_key":                   {Type: framework.TypeString, Description: "Account Key Pair 的公鑰（base64，32 bytes）。"},
 			"signing_public_key":           {Type: framework.TypeString, Description: "Signing Key 的 Ed25519 公鑰（base64，32 bytes）。"},
 			"signature":                    signatureField,
+			"rotation_signature":           {Type: framework.TypeString, Description: "輪替簽章金鑰時，舊金鑰對輪替訊息的簽章（base64）。"},
 			"encrypted_private_key":        {Type: framework.TypeString, Description: "以 Account Unlock Key 加密的私鑰（base64）。"},
 			"recovery_wrapped_private_key": {Type: framework.TypeString, Description: "以 Recovery Key 加密的私鑰（base64）。"},
 			"kdf_salt":                     {Type: framework.TypeString, Description: "Argon2id 的 salt（base64，16 bytes）。"},
@@ -174,18 +177,28 @@ func (b *osvBackend) accountWrite(ctx context.Context, req *logical.Request, d *
 		}
 	}
 	// 註冊由記錄內的新簽章金鑰自己簽（證明持有私鑰）；更新必須由「已儲存」的簽章金鑰簽，
-	// 只有 token 的人無法覆寫 Account。
-	verifier := a.SigningPublicKey
+	// 只有 token 的人無法覆寫 Account。換簽章金鑰（輪替）時兩邊都要簽：新金鑰簽帳號訊息
+	// （證明持有，避免換成沒有人持有的金鑰而鎖死），舊金鑰簽「同意輪替」。
+	oldKey := a.SigningPublicKey
 	if err := fillAccount(d, a); err != nil {
 		return logical.ErrorResponse(err.Error()), logical.ErrInvalidRequest
 	}
 	a.Version++
-	if verifier == nil {
-		verifier = a.SigningPublicKey
-	}
-	sig, err := requireSignature(d, verifier, accountMessage(a))
+	msg := accountMessage(a)
+	sig, err := requireSignature(d, a.SigningPublicKey, msg)
 	if err != nil {
 		return nil, err
+	}
+	a.RotationSig = nil
+	if oldKey != nil && !bytes.Equal(oldKey, a.SigningPublicKey) {
+		rot, err := decodeB64(d, "rotation_signature", signatureLen)
+		if err != nil {
+			return logical.ErrorResponse("signing key rotation needs rotation_signature from the current key"), logical.ErrInvalidRequest
+		}
+		if !verifySig(oldKey, accountRotationMessage(oldKey, msg), rot) {
+			return nil, errBadSignature()
+		}
+		a.RotationSig = rot
 	}
 	a.Signature = sig
 	a.UpdatedTime = now

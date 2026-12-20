@@ -78,6 +78,10 @@ _Avoid_: Backup file
 **Signing Key**:
 **Account** 專用的簽章金鑰對，與 **Account Key Pair** 分開。私鑰跟 **Account Key Pair** 的私鑰一起加密存放，公鑰存於 **OpenBao**。所有寫入都要用它簽章。
 
+**Rotation**:
+換掉 **Account** 的 **Account Key Pair** 與 **Signing Key**、每個 **Vault** 的 **Vault Key**，以及 **Secret Key** 與 **Recovery Code**，並把存活 **Item** 的最新版本重新加密。舊的歷史 **Version** 仍可讀。懷疑憑證外洩時使用；它不同於更換 **Master Password**。
+_Avoid_: Re-key（復原也會換 **Secret Key**，但不換金鑰）
+
 **Signed Record**:
 帶有 **Signing Key** 簽章的儲存紀錄（**Account**、**Vault**、**Version**、刪除標記）。**OpenBao** 外掛拒絕沒有有效簽章的寫入，**CLI** 讀取時再驗一次，不信任伺服器。
 
