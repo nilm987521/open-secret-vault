@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
-use osv::{token, session, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::Api, config::{self, Config}, keystore::{self, Location}, kit};
+use osv::{token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::Api, config::{self, Config}, keystore::{self, Location}, kit};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 use std::{path::PathBuf, time::Duration};
@@ -21,12 +21,26 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum StateCmd {
+    /// 清除本機的 Seen-state。只在你確定伺服器被合法還原（例如從備份）之後使用：
+    /// 清除後，下一次讀取會重新信任伺服器。
+    Reset {
+        /// 只清除這個 Vault（以 ID 指定）；省略則全部清除
+        #[arg(long)]
+        vault: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// 註冊 Account：產生 Secret Key 與 Recovery Code，並輸出 Emergency Kit
     Register {
         /// Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
         #[arg(long, default_value = "osv-emergency-kit.txt")]
         kit_path: PathBuf,
+        /// Recovery Code 的輸出路徑。刻意與 Emergency Kit 分開成另一個檔案，請分開保管
+        #[arg(long, default_value = "osv-recovery-code.txt")]
+        recovery_path: PathBuf,
         /// 從標準輸入讀取 Master Password（單行），不做互動提示
         #[arg(long)]
         password_stdin: bool,
@@ -36,6 +50,9 @@ enum Cmd {
         /// 新 Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
         #[arg(long, default_value = "osv-emergency-kit.txt")]
         kit_path: PathBuf,
+        /// Recovery Code 的輸出路徑。刻意與 Emergency Kit 分開成另一個檔案，請分開保管
+        #[arg(long, default_value = "osv-recovery-code.txt")]
+        recovery_path: PathBuf,
         /// 從標準輸入讀取：第一行 Recovery Code，第二行新的 Master Password
         #[arg(long)]
         stdin: bool,
@@ -57,6 +74,16 @@ enum Cmd {
     Status,
     /// 清除記憶體中的金鑰並停止 agent
     Lock,
+    /// 驗證 Vault 內每個 Item、每個版本的簽章與雜湊鏈，並更新本機的 Seen-state
+    Verify {
+        /// Vault 名稱或 ID；省略則驗證所有 Vault
+        vault: Option<String>,
+    },
+    /// 管理本機記錄的「見過的版本」（用來發現伺服器回滾或隱藏資料）
+    State {
+        #[command(subcommand)]
+        cmd: StateCmd,
+    },
     /// 讀取 Secret Reference（op://vault/item/field）指向的值
     Read {
         reference: String,
@@ -224,12 +251,12 @@ fn main() -> Result<()> {
             println!("{}", if token::logout(&socket)? { "logged out" } else { "no token in the agent" });
             Ok(())
         }
-        Cmd::Register { kit_path, password_stdin } => register(&cfg, &socket, &kit_path, password_stdin),
-        Cmd::Recover { kit_path, stdin } => recover(&cfg, &socket, &kit_path, stdin),
+        Cmd::Register { kit_path, recovery_path, password_stdin } => register(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, password_stdin),
+        Cmd::Recover { kit_path, recovery_path, stdin } => recover(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, stdin),
         Cmd::Unlock { password_stdin, ask_secret_key } => unlock(&cfg, &socket, password_stdin, ask_secret_key),
         Cmd::Read { reference, no_newline } => {
             let r: Reference = reference.parse()?;
-            let s = Session::open(&cfg.address, &cfg.mount, &socket)?;
+            let s = open_session(&cfg, &socket)?;
             let v = Resolver::new(&s).resolve(&r)?;
             use std::io::Write;
             let mut out = std::io::stdout().lock();
@@ -244,6 +271,31 @@ fn main() -> Result<()> {
             import_csv(&cfg, &socket, &file, &vault, kind.as_deref(), &tags, &maps, dry_run, allow_duplicates)
         }
         Cmd::Vault { cmd } => vault_cmd(&cfg, &socket, cmd),
+        Cmd::Verify { vault } => {
+            let s = open_session(&cfg, &socket)?;
+            let vaults = match vault {
+                Some(v) => vec![s.resolve_vault(&v)?],
+                None => s.vaults()?,
+            };
+            for v in &vaults {
+                let (items, versions) = s.verify_vault(v)?;
+                println!("{}  {}: {items} item(s), {versions} version(s), all signatures and hash chains valid", v.id, v.meta.name);
+            }
+            Ok(())
+        }
+        Cmd::State { cmd: StateCmd::Reset { vault } } => {
+            if let Some(v) = &vault
+                && !osv::vault::is_id(v)
+            {
+                bail!("--vault takes a vault ID (a hidden vault cannot be looked up by name)");
+            }
+            let mut st = seen_state(&cfg)?;
+            st.reset(vault.as_deref());
+            st.save()?;
+            println!("{}", match vault { Some(v) => format!("forgot what was seen about vault {v}"), None => "forgot everything seen so far".to_string() });
+            println!("The next read will trust whatever the server returns.");
+            Ok(())
+        }
         Cmd::Item { cmd } => item_cmd(&cfg, &socket, cmd),
         Cmd::Lock => {
             let c = Client::new(socket);
@@ -307,7 +359,49 @@ fn warn_if_file(loc: Location) {
     }
 }
 
-fn register(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, password_stdin: bool) -> Result<()> {
+/// Emergency Kit 與 Recovery Code 各一個檔案。兩者必須先寫好，伺服器才會被要求接受變更。
+struct Sheets<'a> {
+    kit: &'a std::path::Path,
+    recovery: &'a std::path::Path,
+}
+
+impl Sheets<'_> {
+    fn write(&self, cfg: &Config, secs: u64, reg: &account::Registration) -> Result<()> {
+        if self.kit == self.recovery {
+            bail!("--kit-path and --recovery-path must be different files: the Recovery Code must not share a sheet with the Secret Key");
+        }
+        let date = kit::utc_date(secs);
+        kit::write(self.kit, &kit::render(&cfg.address, &cfg.mount, &date, &reg.secret_key))?;
+        if let Err(e) = kit::write(self.recovery, &kit::render_recovery(&cfg.address, &cfg.mount, &date, &reg.recovery_code)) {
+            let _ = std::fs::remove_file(self.kit);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(self.kit);
+        let _ = std::fs::remove_file(self.recovery);
+    }
+}
+
+fn seen_state(cfg: &Config) -> Result<SeenState> {
+    SeenState::load(seen::path_for(&config::data_dir(), &cfg.profile()))
+}
+
+fn open_session(cfg: &Config, socket: &std::path::Path) -> Result<Session> {
+    Session::open(&cfg.address, &cfg.mount, socket, seen_state(cfg)?)
+}
+
+/// 記下剛寫入或讀到的 Account 版本；之後伺服器回報較舊的版本就會被發現。
+fn remember_account(cfg: &Config, version: u64, e: &account::AccountEnvelope) -> Result<()> {
+    let hash = crypto::sign::sha256(&account::message(e, version)?);
+    let mut st = seen_state(cfg)?;
+    st.observe_account(version, &hash)?;
+    st.save()
+}
+
+fn register(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, password_stdin: bool) -> Result<()> {
     let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     if api.get_account()?.is_some() {
         bail!("this identity already has an Account on {}; use `osv unlock`", cfg.address);
@@ -324,19 +418,20 @@ fn register(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, 
 
     let reg = account::register(&pw, KdfParams::default())?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let sheet = kit::render(&cfg.address, &cfg.mount, &kit::utc_date(secs), &reg.secret_key, &reg.recovery_code);
+    sheets.write(cfg, secs, &reg)?;
 
     // 先寫 Emergency Kit 再上傳：上傳成功後才失去重來的機會，所以保管用的檔案必須先存在。
-    kit::write(kit_path, &sheet)?;
     if let Err(e) = api.put_account(&reg.envelope, None) {
-        let _ = std::fs::remove_file(kit_path);
+        sheets.remove();
         return Err(e.context("registration failed; no Account was created"));
     }
     let loc = keystore::default_store().set(&cfg.profile(), &reg.secret_key).context("Account created, but the Secret Key could not be stored locally; it is in the Emergency Kit")?;
+    remember_account(cfg, 1, &reg.envelope)?;
 
     println!("Account created on {} ({}/).", cfg.address, cfg.mount);
-    println!("Emergency Kit written to {}", kit_path.display());
-    println!("It holds your Secret Key and Recovery Code. Print it or move it offline, then delete the file.");
+    println!("Emergency Kit (Secret Key) written to {}", sheets.kit.display());
+    println!("Recovery Code written to {}", sheets.recovery.display());
+    println!("Print both or move them offline, then delete the files. Keep them in DIFFERENT places: anyone holding the Recovery Code can unlock your account without your Master Password.");
     warn_if_file(loc);
     Ok(())
 }
@@ -359,20 +454,21 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
         prompt_password("Secret Key (not stored on this device): ", password_stdin)?
     };
 
-    let private = account::unlock(&stored.envelope, &pw, secret_key.trim())?;
+    let keys = account::unlock(&stored.envelope, stored.version, &pw, secret_key.trim())?;
+    remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
 
     if !known {
         warn_if_file(store.set(&cfg.profile(), secret_key.trim())?);
     }
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    client.set("account.private-key", &*Zeroizing::new(private.to_bytes()))?;
+    client.set(session::AGENT_KEY, &*keys.to_bundle())?;
     println!("unlocked");
     Ok(())
 }
 
 fn vault_cmd(cfg: &Config, socket: &std::path::Path, cmd: VaultCmd) -> Result<()> {
-    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    let s = open_session(cfg, socket)?;
     match cmd {
         VaultCmd::List => {
             for v in s.vaults()? {
@@ -411,7 +507,7 @@ fn parse_field(spec: &str) -> Result<Field> {
 }
 
 fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> {
-    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    let s = open_session(cfg, socket)?;
     match cmd {
         ItemCmd::List { vault } => {
             let v = s.resolve_vault(&vault)?;
@@ -517,7 +613,7 @@ fn run_cmd(cfg: &Config, socket: &std::path::Path, env_files: &[PathBuf], comman
     cmd.env_remove("OSV_TOKEN").env_remove("BAO_TOKEN");
 
     let needs_secrets = vars.iter().any(|(_, v)| reference::is_reference(v));
-    let session = if needs_secrets { Some(Session::open(&cfg.address, &cfg.mount, socket)?) } else { None };
+    let session = if needs_secrets { Some(open_session(cfg, socket)?) } else { None };
     let mut resolver = session.as_ref().map(Resolver::new);
     for (name, value) in &vars {
         if reference::is_reference(value) {
@@ -528,12 +624,15 @@ fn run_cmd(cfg: &Config, socket: &std::path::Path, env_files: &[PathBuf], comman
             cmd.env(name, value);
         }
     }
-    // 任何一個失敗都會在這之前就中止，不會執行指令。
+    // 任何一個失敗都會在這之前就中止，不會執行指令。exec 不會跑 Drop，所以先把 Seen-state 寫回。
+    if let Some(s) = &session {
+        s.save_state()?;
+    }
     let err = cmd.exec();
     bail!("cannot run {:?}: {err}", command[0])
 }
 
-fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, from_stdin: bool) -> Result<()> {
+fn recover(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, from_stdin: bool) -> Result<()> {
     let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     let Some(stored) = api.get_account()? else {
         bail!("no Account on {}; run `osv register` first", cfg.address);
@@ -541,7 +640,8 @@ fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, f
 
     let code = prompt_password("Recovery Code: ", from_stdin)?;
     // 先在本地驗證 Recovery Code；錯誤時不會對伺服器做任何寫入。
-    let private = account::unlock_with_recovery(&stored.envelope, code.trim())?;
+    let keys = account::unlock_with_recovery(&stored.envelope, stored.version, code.trim())?;
+    remember_account(cfg, stored.version, &stored.envelope)?;
 
     let pw = prompt_password("New Master Password: ", from_stdin)?;
     account::check_password(&pw)?;
@@ -552,14 +652,13 @@ fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, f
         }
     }
 
-    let reg = account::rekey(&private, &pw, KdfParams::default())?;
+    let reg = account::rekey(keys, &pw, KdfParams::default(), stored.version + 1)?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let sheet = kit::render(&cfg.address, &cfg.mount, &kit::utc_date(secs), &reg.secret_key, &reg.recovery_code);
+    sheets.write(cfg, secs, &reg)?;
 
     // 與註冊相同：新的 Secret Key 與 Recovery Code 必須在伺服器接受變更之前就已寫入 Emergency Kit。
-    kit::write(kit_path, &sheet)?;
     if let Err(e) = api.put_account(&reg.envelope, Some(stored.version)) {
-        let _ = std::fs::remove_file(kit_path);
+        sheets.remove();
         return Err(e.context("recovery failed; nothing was changed"));
     }
     let loc = keystore::default_store()
@@ -568,11 +667,13 @@ fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, f
 
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    client.set(session::AGENT_KEY, &*Zeroizing::new(private.to_bytes()))?;
+    client.set(session::AGENT_KEY, &*reg.keys.to_bundle())?;
+    remember_account(cfg, stored.version + 1, &reg.envelope)?;
 
     println!("Account recovered. Your Master Password, Secret Key and Recovery Code were all replaced; the old ones no longer work.");
-    println!("New Emergency Kit written to {}", kit_path.display());
-    println!("Print it or move it offline, then delete the file. Update the Secret Key on your other devices.");
+    println!("New Emergency Kit (Secret Key) written to {}", sheets.kit.display());
+    println!("New Recovery Code written to {}", sheets.recovery.display());
+    println!("Print both or move them offline, then delete the files, and keep them in different places. Update the Secret Key on your other devices.");
     warn_if_file(loc);
     println!("unlocked");
     Ok(())
@@ -600,7 +701,7 @@ fn import_csv(cfg: &Config, socket: &std::path::Path, file: &std::path::Path, va
     let parsed = import::parse(&data, &overrides, tags, kind).with_context(|| format!("{}", file.display()))?;
     drop(data);
 
-    let s = Session::open(&cfg.address, &cfg.mount, socket)?;
+    let s = open_session(cfg, socket)?;
     let v = s.resolve_vault(vault)?;
     let existing: std::collections::HashSet<_> = if allow_duplicates { Default::default() } else { s.items(&v)?.iter().map(|i| import::dup_key(&i.item)).collect() };
     let (todo, dups): (Vec<_>, Vec<_>) = parsed.rows.iter().partition(|r| !existing.contains(&import::dup_key(&r.item)));

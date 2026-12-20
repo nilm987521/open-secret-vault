@@ -72,7 +72,7 @@ grep -rq 'hvs\.' "$W/data" "$W/cfg" 2>/dev/null && fail "token written to disk"
 
 echo "use the agent token: register, unlock, vault"
 PW="oidc test master password"
-echo "$PW" | $B register --password-stdin --kit-path "$W/kit.txt" >/dev/null || fail "register with agent token"
+echo "$PW" | $B register --password-stdin --kit-path "$W/kit.txt" --recovery-path "$W/rc.txt" >/dev/null || fail "register with agent token"
 echo "$PW" | $B unlock --password-stdin >/dev/null || fail "unlock with agent token"
 $B vault create Personal >/dev/null || fail "vault create"
 [[ "$($B vault list)" == *Personal* ]] || fail "vault list"

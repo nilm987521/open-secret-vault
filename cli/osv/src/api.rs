@@ -1,7 +1,11 @@
 //! 與 OpenBao 外掛溝通的最小 HTTP 客戶端。只傳送密文 Envelope 與 token。
 
-use crate::account::AccountEnvelope;
+use crate::{
+    account::AccountEnvelope,
+    vault::{Member, SignedVault},
+};
 use anyhow::{Context, Result, bail};
+use data_encoding::BASE64;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -29,21 +33,23 @@ pub struct Api {
 pub struct StoredAccount {
     pub envelope: AccountEnvelope,
     pub version: u64,
+    /// 伺服器認得的呼叫者身分。簽章訊息要用到；被竄改只會讓簽章驗證失敗。
+    pub entity_id: String,
 }
 
-/// Vault 的 Envelope（base64 字串，外掛視為不透明）。
-#[derive(Debug, Clone)]
-pub struct VaultRecord {
-    pub version: u64,
-    pub encrypted_metadata: String,
-    pub wrapped_vault_key: String,
-}
-
+/// 伺服器回傳的 Item 版本。除了 `created_by` 之外的欄位全都由簽章涵蓋，使用前必須驗證。
 #[derive(Debug, Clone)]
 pub struct ItemRecord {
     pub version: u64,
-    pub envelope: String,
+    pub envelope: Vec<u8>,
     pub deleted: bool,
+    pub prev_hash: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub signer: String,
+}
+
+fn b64(d: &Value, key: &str) -> Result<Vec<u8>> {
+    BASE64.decode(d[key].as_str().unwrap_or_default().as_bytes()).with_context(|| format!("malformed {key} from server"))
 }
 
 #[derive(Debug, Clone)]
@@ -109,8 +115,9 @@ impl Api {
         let (s, d) = self.call("GET", "accounts/me", &[], None)?;
         if s == 404 { return Ok(None); }
         let version = d["version"].as_u64().context("missing version")?;
+        let entity_id = d["entity_id"].as_str().context("missing entity_id")?.to_string();
         let envelope = serde_json::from_value(d).context("malformed account data")?;
-        Ok(Some(StoredAccount { envelope, version }))
+        Ok(Some(StoredAccount { envelope, version, entity_id }))
     }
 
     /// 註冊（`expected_version` 為 `None`）或更新。
@@ -132,21 +139,37 @@ impl Api {
         Ok(Self::keys(&d))
     }
 
-    pub fn get_vault(&self, id: &str) -> Result<Option<VaultRecord>> {
+    pub fn get_vault(&self, id: &str) -> Result<Option<SignedVault>> {
         let (s, d) = match self.call("GET", &format!("vaults/{id}"), &[], None) {
             Err(e) if matches!(e.downcast_ref::<ApiError>(), Some(ApiError::Forbidden)) => return Ok(None),
             r => r?,
         };
         if s == 404 { return Ok(None); }
-        Ok(Some(VaultRecord {
+        let mut members = vec![];
+        for m in d["members"].as_array().context("missing members")? {
+            members.push(Member {
+                entity: m["entity"].as_str().context("malformed member")?.into(),
+                role: m["role"].as_str().context("malformed member")?.into(),
+                wrapped_vault_key: b64(m, "wrapped_vault_key")?,
+            });
+        }
+        Ok(Some(SignedVault {
             version: d["version"].as_u64().context("missing version")?,
-            encrypted_metadata: d["encrypted_metadata"].as_str().context("missing metadata")?.into(),
-            wrapped_vault_key: d["wrapped_vault_key"].as_str().context("missing key")?.into(),
+            encrypted_metadata: b64(&d, "encrypted_metadata")?,
+            members,
+            signer: d["signer"].as_str().context("missing signer")?.into(),
+            signature: b64(&d, "signature")?,
         }))
     }
 
-    pub fn create_vault(&self, id: &str, encrypted_metadata: &str, wrapped_vault_key: &str) -> Result<()> {
-        let body = json!({"encrypted_metadata": encrypted_metadata, "wrapped_vault_key": wrapped_vault_key});
+    /// 建立 Vault。簽章由 `SignedVault` 帶著，外掛驗證後才接受。
+    pub fn create_vault(&self, id: &str, v: &SignedVault) -> Result<()> {
+        let me = v.members.first().context("a new vault needs its owner")?;
+        let body = json!({
+            "encrypted_metadata": BASE64.encode(&v.encrypted_metadata),
+            "wrapped_vault_key": BASE64.encode(&me.wrapped_vault_key),
+            "signature": BASE64.encode(&v.signature),
+        });
         self.call("PUT", &format!("vaults/{id}"), &[], Some(&body))?;
         Ok(())
     }
@@ -171,21 +194,27 @@ impl Api {
         if s == 404 { return Ok(None); }
         Ok(Some(ItemRecord {
             version: d["version"].as_u64().context("missing version")?,
-            envelope: d["envelope"].as_str().unwrap_or_default().into(),
+            envelope: b64(&d, "envelope")?,
             deleted: d["deleted"].as_bool().unwrap_or(false),
+            prev_hash: b64(&d, "prev_hash")?,
+            signature: b64(&d, "signature")?,
+            signer: d["signer"].as_str().context("missing signer")?.into(),
         }))
     }
 
-    /// 新增（`expected_version` 為 `None`）或寫入新版本。成功時回傳新版本號。
-    pub fn put_item(&self, vault: &str, item: &str, envelope: &str, expected_version: Option<u64>) -> Result<u64> {
-        let mut body = json!({"envelope": envelope});
+    /// 新增（`expected_version` 為 `None`）或寫入新版本。`prev_hash` 與 `signature` 由呼叫端算好。
+    /// 成功時回傳新版本號。
+    pub fn put_item(&self, vault: &str, item: &str, envelope: &[u8], expected_version: Option<u64>, prev_hash: &[u8; 32], signature: &[u8]) -> Result<u64> {
+        let mut body = json!({"envelope": BASE64.encode(envelope), "prev_hash": BASE64.encode(prev_hash), "signature": BASE64.encode(signature)});
         if let Some(v) = expected_version { body["expected_version"] = v.into(); }
         let (_, d) = self.call("PUT", &format!("vaults/{vault}/items/{item}"), &[], Some(&body))?;
         d["version"].as_u64().context("missing version in response")
     }
 
-    pub fn delete_item(&self, vault: &str, item: &str, expected_version: u64) -> Result<()> {
-        self.call("DELETE", &format!("vaults/{vault}/items/{item}"), &[("expected_version", expected_version.to_string())], None)?;
+    /// 寫入刪除標記（一個帶簽章的新版本）。
+    pub fn delete_item(&self, vault: &str, item: &str, expected_version: u64, prev_hash: &[u8; 32], signature: &[u8]) -> Result<()> {
+        let q = [("expected_version", expected_version.to_string()), ("prev_hash", BASE64.encode(prev_hash)), ("signature", BASE64.encode(signature))];
+        self.call("DELETE", &format!("vaults/{vault}/items/{item}"), &q, None)?;
         Ok(())
     }
 }

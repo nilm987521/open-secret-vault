@@ -10,3 +10,4 @@
 ## Consequences
 
 - 這條 key wrap 必須在註冊時就存在，日後補做要遷移所有既有 **Account**。
+- **Recovery Code** 單獨就能取回帳號金鑰，所以不與 **Emergency Kit** 放在同一份檔案，也不提供寫下 **Master Password** 的欄位（安全審查 F8）。

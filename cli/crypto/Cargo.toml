@@ -7,6 +7,7 @@ edition = "2024"
 argon2 = "0.6.0"
 chacha20poly1305 = "0.11.0"
 data-encoding = "2.11.1"
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 getrandom = "0.4.4"
 hkdf = "0.13.0"
 hpke = { version = "0.15.3", default-features = false, features = ["alloc", "getrandom", "chacha", "x25519"] }

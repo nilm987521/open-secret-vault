@@ -1,17 +1,20 @@
-//! Account 的建立與解鎖：把 Master Password 與 Secret Key 轉成 Account Key Pair 的私鑰。
+//! Account 的建立與解鎖：把 Master Password 與 Secret Key 轉成 Account 的兩把私鑰（加密與簽章）。
 //! 這裡全是純函式，不碰網路與檔案。伺服器永遠只看到下面的 `AccountEnvelope`。
+//! Envelope 帶有簽章（ADR-0004）：只有 token 的人無法偽造或覆寫它。
 
+use crate::keys::{AccountKeys, BUNDLE_LEN};
 use anyhow::{Result, bail};
 use crypto::{
     aead, codes,
     kdf::{self, KdfParams},
-    wrap::{self, PrivateKey},
+    sign::{self, VerifyingKey},
 };
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MIN_PASSWORD_CHARS: usize = 10;
 
 /// 客戶端可接受的 KDF 參數範圍。伺服器若被攻破，可能回傳過弱的參數誘使客戶端降級，
@@ -27,27 +30,31 @@ pub const MAX_PARALLELISM: u32 = 64;
 pub struct AccountEnvelope {
     pub schema_version: u32,
     pub public_key: String,
+    pub signing_public_key: String,
     pub encrypted_private_key: String,
     pub recovery_wrapped_private_key: String,
     pub kdf_salt: String,
     pub kdf_memory_kib: u32,
     pub kdf_iterations: u32,
     pub kdf_parallelism: u32,
+    #[serde(default)]
+    pub signature: String,
 }
 
 /// 註冊的結果。`secret_key` 與 `recovery_code` 只存在於本機，要交給使用者保管。
 pub struct Registration {
     pub envelope: AccountEnvelope,
+    pub keys: AccountKeys,
     pub secret_key: Zeroizing<String>,
     pub recovery_code: Zeroizing<String>,
 }
 
-// AAD 綁定公鑰：把另一個 Account 的加密私鑰換進來時，解密會失敗。
-fn aad_unlock(public_key: &[u8]) -> Vec<u8> {
-    [b"osv/account/private-key/v1".as_slice(), public_key].concat()
+// AAD 綁定兩把公鑰：把另一個 Account 的加密私鑰換進來時，解密會失敗。
+fn aad_unlock(public_key: &[u8], signing_public_key: &[u8]) -> Vec<u8> {
+    [b"osv/account/private-key/v2".as_slice(), public_key, signing_public_key].concat()
 }
-fn aad_recovery(public_key: &[u8]) -> Vec<u8> {
-    [b"osv/account/recovery/v1".as_slice(), public_key].concat()
+fn aad_recovery(public_key: &[u8], signing_public_key: &[u8]) -> Vec<u8> {
+    [b"osv/account/recovery/v2".as_slice(), public_key, signing_public_key].concat()
 }
 
 pub fn check_password(pw: &str) -> Result<()> {
@@ -55,6 +62,12 @@ pub fn check_password(pw: &str) -> Result<()> {
         bail!("Master Password must be at least {MIN_PASSWORD_CHARS} characters");
     }
     Ok(())
+}
+
+/// 進 KDF 之前先做 NFKC 正規化：同一個密碼在不同平臺、輸入法（NFC 與 NFD、全形與半形）下
+/// 位元組不同，會讓使用者換裝置後解不開。這個規則是 schema v2 的一部分，不能再改。
+fn password_bytes(pw: &str) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(pw.nfkc().collect::<String>().into_bytes())
 }
 
 pub fn validate_kdf_params(p: &KdfParams) -> Result<()> {
@@ -67,48 +80,6 @@ pub fn validate_kdf_params(p: &KdfParams) -> Result<()> {
     Ok(())
 }
 
-pub fn register(master_password: &str, params: KdfParams) -> Result<Registration> {
-    let (private, _) = wrap::generate_keypair();
-    seal_account(&private, master_password, params)
-}
-
-/// 用 Recovery Code 取回私鑰後，設定新的 Master Password，並換新 Secret Key 與 Recovery Code。
-/// Account Key Pair 不變，所以已經以公鑰包裝的 Vault Key 不需要重新包裝。
-pub fn rekey(private: &PrivateKey, new_master_password: &str, params: KdfParams) -> Result<Registration> {
-    seal_account(private, new_master_password, params)
-}
-
-fn seal_account(private: &PrivateKey, master_password: &str, params: KdfParams) -> Result<Registration> {
-    check_password(master_password)?;
-    let (secret_key, sk_raw) = codes::generate_secret_key()?;
-    let (recovery_code, rc_raw) = codes::generate_recovery_code()?;
-    let sk_raw = Zeroizing::new(sk_raw);
-    let rc_raw = Zeroizing::new(rc_raw);
-
-    let salt = kdf::random_salt()?;
-    let unlock_key = kdf::derive_account_unlock_key(master_password.as_bytes(), &*sk_raw, &salt, params)?;
-    let pk = private.public_key().to_bytes();
-    let sk_bytes = Zeroizing::new(private.to_bytes());
-
-    let encrypted = aead::encrypt(&unlock_key, &aad_unlock(&pk), &*sk_bytes)?;
-    let recovery = aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk), &*sk_bytes)?;
-
-    Ok(Registration {
-        envelope: AccountEnvelope {
-            schema_version: SCHEMA_VERSION,
-            public_key: BASE64.encode(&pk),
-            encrypted_private_key: BASE64.encode(&encrypted),
-            recovery_wrapped_private_key: BASE64.encode(&recovery),
-            kdf_salt: BASE64.encode(&salt),
-            kdf_memory_kib: params.memory_kib,
-            kdf_iterations: params.iterations,
-            kdf_parallelism: params.parallelism,
-        },
-        secret_key: Zeroizing::new(secret_key),
-        recovery_code: Zeroizing::new(recovery_code),
-    })
-}
-
 fn decode(s: &str, what: &str) -> Result<Vec<u8>> {
     BASE64.decode(s.as_bytes()).map_err(|_| anyhow::anyhow!("account data is corrupt: {what}"))
 }
@@ -117,42 +88,130 @@ fn params_of(e: &AccountEnvelope) -> KdfParams {
     KdfParams { memory_kib: e.kdf_memory_kib, iterations: e.kdf_iterations, parallelism: e.kdf_parallelism }
 }
 
-/// 以 Master Password 與 Secret Key 解開私鑰。密碼或 Secret Key 錯誤時，錯誤訊息不區分是哪一個。
-pub fn unlock(e: &AccountEnvelope, master_password: &str, secret_key: &str) -> Result<PrivateKey> {
+/// 簽章訊息；`version` 是這份 Envelope 在伺服器上的版本（註冊為 1，每次更新加 1）。
+pub fn message(e: &AccountEnvelope, version: u64) -> Result<Vec<u8>> {
+    let (pk, spk) = (decode(&e.public_key, "public key")?, decode(&e.signing_public_key, "signing key")?);
+    let (epk, rpk, salt) = (decode(&e.encrypted_private_key, "private key")?, decode(&e.recovery_wrapped_private_key, "recovery data")?, decode(&e.kdf_salt, "salt")?);
+    Ok(sign::account_message(&sign::AccountRecord {
+        version,
+        schema_version: e.schema_version as u64,
+        public_key: &pk,
+        signing_public_key: &spk,
+        encrypted_private_key: &epk,
+        recovery_wrapped_private_key: &rpk,
+        kdf_salt: &salt,
+        kdf_memory_kib: e.kdf_memory_kib as u64,
+        kdf_iterations: e.kdf_iterations as u64,
+        kdf_parallelism: e.kdf_parallelism as u64,
+    }))
+}
+
+fn sign_envelope(e: &mut AccountEnvelope, version: u64, keys: &AccountKeys) -> Result<()> {
+    e.signature = BASE64.encode(&keys.signing.sign(&message(e, version)?));
+    Ok(())
+}
+
+/// 驗證 Envelope 的簽章與它宣稱的簽章公鑰，並確認這把公鑰就是自己的（由解開的金鑰算出）。
+pub fn verify(e: &AccountEnvelope, version: u64, trusted: &VerifyingKey) -> Result<()> {
+    let forged = || anyhow::anyhow!("account data has an invalid signature; the server may have tampered with it");
+    if decode(&e.signing_public_key, "signing key")? != trusted.to_bytes() {
+        return Err(forged());
+    }
+    trusted.verify(&message(e, version)?, &decode(&e.signature, "signature")?).map_err(|_| forged())
+}
+
+/// 全新的 Account：兩把新金鑰，版本 1。
+pub fn register(master_password: &str, params: KdfParams) -> Result<Registration> {
+    seal_account(AccountKeys::generate()?, master_password, params, 1)
+}
+
+/// 用 Recovery Code 取回金鑰後，設定新的 Master Password，並換新 Secret Key 與 Recovery Code。
+/// 金鑰不變，所以已經以公鑰包裝的 Vault Key 不需要重新包裝。`new_version` 是更新後的版本號。
+pub fn rekey(keys: AccountKeys, new_master_password: &str, params: KdfParams, new_version: u64) -> Result<Registration> {
+    seal_account(keys, new_master_password, params, new_version)
+}
+
+fn seal_account(keys: AccountKeys, master_password: &str, params: KdfParams, version: u64) -> Result<Registration> {
+    check_password(master_password)?;
+    let (secret_key, sk_raw) = codes::generate_secret_key()?;
+    let (recovery_code, rc_raw) = codes::generate_recovery_code()?;
+    let sk_raw = Zeroizing::new(sk_raw);
+    let rc_raw = Zeroizing::new(rc_raw);
+
+    let salt = kdf::random_salt()?;
+    let unlock_key = kdf::derive_account_unlock_key(&password_bytes(master_password), &*sk_raw, &salt, params)?;
+    let pk = keys.public_key().to_bytes();
+    let spk = keys.verifying_key().to_bytes();
+    let bundle = keys.to_bundle();
+
+    let encrypted = aead::encrypt(&unlock_key, &aad_unlock(&pk, &spk), &*bundle)?;
+    let recovery = aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &*bundle)?;
+
+    let mut envelope = AccountEnvelope {
+        schema_version: SCHEMA_VERSION,
+        public_key: BASE64.encode(&pk),
+        signing_public_key: BASE64.encode(&spk),
+        encrypted_private_key: BASE64.encode(&encrypted),
+        recovery_wrapped_private_key: BASE64.encode(&recovery),
+        kdf_salt: BASE64.encode(&salt),
+        kdf_memory_kib: params.memory_kib,
+        kdf_iterations: params.iterations,
+        kdf_parallelism: params.parallelism,
+        signature: String::new(),
+    };
+    sign_envelope(&mut envelope, version, &keys)?;
+    Ok(Registration { envelope, keys, secret_key: Zeroizing::new(secret_key), recovery_code: Zeroizing::new(recovery_code) })
+}
+
+/// 以 Master Password 與 Secret Key 解開金鑰。密碼或 Secret Key 錯誤時，錯誤訊息不區分是哪一個。
+/// `version` 是伺服器回報的版本，簽章包含它。
+pub fn unlock(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str) -> Result<AccountKeys> {
+    let params = params_of(e);
+    validate_kdf_params(&params)?;
+    unlock_with_params(e, version, master_password, secret_key, params)
+}
+
+fn unlock_with_params(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, params: KdfParams) -> Result<AccountKeys> {
     let wrong = || anyhow::anyhow!("wrong Master Password or Secret Key");
     if e.schema_version != SCHEMA_VERSION {
         bail!("unsupported account schema_version {}", e.schema_version);
     }
-    let params = params_of(e);
-    validate_kdf_params(&params)?;
     let sk_raw = Zeroizing::new(codes::parse_secret_key(secret_key).map_err(|_| anyhow::anyhow!("malformed Secret Key"))?);
     let salt: [u8; kdf::SALT_LEN] = decode(&e.kdf_salt, "salt")?.try_into().map_err(|_| anyhow::anyhow!("account data is corrupt: salt"))?;
-    let pk = decode(&e.public_key, "public key")?;
+    let (pk, spk) = (decode(&e.public_key, "public key")?, decode(&e.signing_public_key, "signing key")?);
 
-    let key = kdf::derive_account_unlock_key(master_password.as_bytes(), &*sk_raw, &salt, params)?;
+    let key = kdf::derive_account_unlock_key(&password_bytes(master_password), &*sk_raw, &salt, params)?;
     let blob = decode(&e.encrypted_private_key, "private key")?;
-    let plain = Zeroizing::new(aead::decrypt(&key, &aad_unlock(&pk), &blob).map_err(|_| wrong())?);
-    finish(&plain, &pk)
+    let plain = Zeroizing::new(aead::decrypt(&key, &aad_unlock(&pk, &spk), &blob).map_err(|_| wrong())?);
+    finish(e, version, &plain)
 }
 
-/// 以 Recovery Code 解開私鑰（復原流程使用）。
-pub fn unlock_with_recovery(e: &AccountEnvelope, recovery_code: &str) -> Result<PrivateKey> {
+/// 以 Recovery Code 解開金鑰（復原流程使用）。
+pub fn unlock_with_recovery(e: &AccountEnvelope, version: u64, recovery_code: &str) -> Result<AccountKeys> {
+    if e.schema_version != SCHEMA_VERSION {
+        bail!("unsupported account schema_version {}", e.schema_version);
+    }
     let rc = Zeroizing::new(codes::parse_recovery_code(recovery_code).map_err(|_| anyhow::anyhow!("malformed Recovery Code"))?);
-    let pk = decode(&e.public_key, "public key")?;
+    let (pk, spk) = (decode(&e.public_key, "public key")?, decode(&e.signing_public_key, "signing key")?);
     let blob = decode(&e.recovery_wrapped_private_key, "recovery data")?;
     let plain = Zeroizing::new(
-        aead::decrypt(&codes::recovery_key(&rc), &aad_recovery(&pk), &blob).map_err(|_| anyhow::anyhow!("wrong Recovery Code"))?,
+        aead::decrypt(&codes::recovery_key(&rc), &aad_recovery(&pk, &spk), &blob).map_err(|_| anyhow::anyhow!("wrong Recovery Code"))?,
     );
-    finish(&plain, &pk)
+    finish(e, version, &plain)
 }
 
-/// 解出的私鑰必須與伺服器宣稱的公鑰相符，否則視為資料被竄改。
-fn finish(plain: &[u8], expected_public: &[u8]) -> Result<PrivateKey> {
-    let sk = PrivateKey::from_bytes(plain).map_err(|_| anyhow::anyhow!("account data is corrupt: private key"))?;
-    if sk.public_key().to_bytes().as_slice() != expected_public {
+/// 解出的金鑰必須與伺服器宣稱的兩把公鑰相符，且 Envelope 的簽章必須由自己的簽章金鑰簽出，
+/// 否則視為資料被竄改或回滾。
+fn finish(e: &AccountEnvelope, version: u64, plain: &[u8]) -> Result<AccountKeys> {
+    if plain.len() != BUNDLE_LEN {
+        bail!("account data is corrupt: key bundle");
+    }
+    let keys = AccountKeys::from_bundle(plain).map_err(|_| anyhow::anyhow!("account data is corrupt: private key"))?;
+    if BASE64.encode(&keys.public_key().to_bytes()) != e.public_key {
         bail!("account data is inconsistent (public key mismatch)");
     }
-    Ok(sk)
+    verify(e, version, &keys.verifying_key())?;
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -164,39 +223,35 @@ mod tests {
         KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 }
     }
     // 測試用的低成本參數低於客戶端下限，直接走 unlock 會被拒絕，所以用 unlock_unchecked 繞過範圍檢查。
-    fn unlock_unchecked(e: &AccountEnvelope, pw: &str, sk: &str) -> Result<PrivateKey> {
-        let p = params_of(e);
-        let sk_raw = codes::parse_secret_key(sk)?;
-        let salt: [u8; 16] = decode(&e.kdf_salt, "")?.try_into().unwrap();
-        let pk = decode(&e.public_key, "")?;
-        let key = kdf::derive_account_unlock_key(pw.as_bytes(), &sk_raw, &salt, p)?;
-        let plain = aead::decrypt(&key, &aad_unlock(&pk), &decode(&e.encrypted_private_key, "")?).map_err(|_| anyhow::anyhow!("wrong"))?;
-        finish(&plain, &pk)
+    fn unlock_unchecked(e: &AccountEnvelope, version: u64, pw: &str, sk: &str) -> Result<AccountKeys> {
+        unlock_with_params(e, version, pw, sk, params_of(e))
     }
 
     #[test]
     fn register_then_unlock_roundtrip() {
         let r = register(PW, fast()).unwrap();
-        let sk = unlock_unchecked(&r.envelope, PW, &r.secret_key).unwrap();
-        assert_eq!(BASE64.encode(&sk.public_key().to_bytes()), r.envelope.public_key);
+        let keys = unlock_unchecked(&r.envelope, 1, PW, &r.secret_key).unwrap();
+        assert_eq!(BASE64.encode(&keys.public_key().to_bytes()), r.envelope.public_key);
+        assert_eq!(BASE64.encode(&keys.verifying_key().to_bytes()), r.envelope.signing_public_key);
+        assert_eq!(*keys.to_bundle(), *r.keys.to_bundle());
     }
 
     #[test]
     fn wrong_password_or_secret_key_fails() {
         let r = register(PW, fast()).unwrap();
-        assert!(unlock_unchecked(&r.envelope, "another long password", &r.secret_key).is_err());
+        assert!(unlock_unchecked(&r.envelope, 1, "another long password", &r.secret_key).is_err());
         let (other_sk, _) = codes::generate_secret_key().unwrap();
-        assert!(unlock_unchecked(&r.envelope, PW, &other_sk).is_err());
+        assert!(unlock_unchecked(&r.envelope, 1, PW, &other_sk).is_err());
     }
 
     #[test]
-    fn recovery_code_unlocks_same_key_and_wrong_code_fails() {
+    fn recovery_code_unlocks_same_keys_and_wrong_code_fails() {
         let r = register(PW, fast()).unwrap();
-        let sk = unlock_with_recovery(&r.envelope, &r.recovery_code).unwrap();
-        assert_eq!(BASE64.encode(&sk.public_key().to_bytes()), r.envelope.public_key);
+        let keys = unlock_with_recovery(&r.envelope, 1, &r.recovery_code).unwrap();
+        assert_eq!(*keys.to_bundle(), *r.keys.to_bundle());
         let (other, _) = codes::generate_recovery_code().unwrap();
-        assert!(unlock_with_recovery(&r.envelope, &other).is_err());
-        assert!(unlock_with_recovery(&r.envelope, &r.secret_key).is_err(), "Secret Key is not a Recovery Code");
+        assert!(unlock_with_recovery(&r.envelope, 1, &other).is_err());
+        assert!(unlock_with_recovery(&r.envelope, 1, &r.secret_key).is_err(), "Secret Key is not a Recovery Code");
     }
 
     #[test]
@@ -205,10 +260,10 @@ mod tests {
         let b = register(PW, fast()).unwrap();
         let mut forged = a.envelope.clone();
         forged.encrypted_private_key = b.envelope.encrypted_private_key.clone();
-        assert!(unlock_unchecked(&forged, PW, &a.secret_key).is_err());
+        assert!(unlock_unchecked(&forged, 1, PW, &a.secret_key).is_err());
         let mut forged = a.envelope.clone();
         forged.recovery_wrapped_private_key = b.envelope.recovery_wrapped_private_key.clone();
-        assert!(unlock_with_recovery(&forged, &a.recovery_code).is_err());
+        assert!(unlock_with_recovery(&forged, 1, &a.recovery_code).is_err());
     }
 
     #[test]
@@ -221,42 +276,44 @@ mod tests {
         // 兩次註冊產生不同的金鑰與 salt
         let r2 = register(PW, fast()).unwrap();
         assert_ne!(r.envelope.public_key, r2.envelope.public_key);
+        assert_ne!(r.envelope.signing_public_key, r2.envelope.signing_public_key);
         assert_ne!(r.envelope.kdf_salt, r2.envelope.kdf_salt);
         assert_ne!(*r.secret_key, *r2.secret_key);
     }
 
     #[test]
-    fn recovery_rotates_everything_but_keeps_the_key_pair() {
+    fn recovery_rotates_credentials_but_keeps_the_keys() {
         let old = register(PW, fast()).unwrap();
-        let private = unlock_with_recovery(&old.envelope, &old.recovery_code).unwrap();
+        let keys = unlock_with_recovery(&old.envelope, 1, &old.recovery_code).unwrap();
         let new_pw = "a completely new password";
-        let new = rekey(&private, new_pw, fast()).unwrap();
+        let new = rekey(keys, new_pw, fast(), 2).unwrap();
 
-        // 同一把 Account Key Pair：Vault Key 不必重新包裝
+        // 同一組金鑰：Vault Key 不必重新包裝，簽章金鑰也不變
         assert_eq!(new.envelope.public_key, old.envelope.public_key);
+        assert_eq!(new.envelope.signing_public_key, old.envelope.signing_public_key);
         // 新的 Secret Key、Recovery Code、salt
         assert_ne!(*new.secret_key, *old.secret_key);
         assert_ne!(*new.recovery_code, *old.recovery_code);
         assert_ne!(new.envelope.kdf_salt, old.envelope.kdf_salt);
         assert_ne!(new.envelope.encrypted_private_key, old.envelope.encrypted_private_key);
 
-        // 新憑證可以解鎖，得到同一把私鑰
-        let again = unlock_unchecked(&new.envelope, new_pw, &new.secret_key).unwrap();
-        assert_eq!(again.to_bytes(), private.to_bytes());
+        // 新憑證可以解鎖（版本 2），得到同一組金鑰
+        let again = unlock_unchecked(&new.envelope, 2, new_pw, &new.secret_key).unwrap();
+        assert_eq!(*again.to_bundle(), *old.keys.to_bundle());
         // 舊的密碼加舊 Secret Key、舊密碼加新 Secret Key、新密碼加舊 Secret Key 都不行
-        assert!(unlock_unchecked(&new.envelope, PW, &old.secret_key).is_err());
-        assert!(unlock_unchecked(&new.envelope, PW, &new.secret_key).is_err());
-        assert!(unlock_unchecked(&new.envelope, new_pw, &old.secret_key).is_err(), "old Secret Key must be dead");
+        assert!(unlock_unchecked(&new.envelope, 2, PW, &old.secret_key).is_err());
+        assert!(unlock_unchecked(&new.envelope, 2, PW, &new.secret_key).is_err());
+        assert!(unlock_unchecked(&new.envelope, 2, new_pw, &old.secret_key).is_err(), "old Secret Key must be dead");
         // 舊 Recovery Code 對新資料無效，新的有效
-        assert!(unlock_with_recovery(&new.envelope, &old.recovery_code).is_err());
-        assert_eq!(unlock_with_recovery(&new.envelope, &new.recovery_code).unwrap().to_bytes(), private.to_bytes());
+        assert!(unlock_with_recovery(&new.envelope, 2, &old.recovery_code).is_err());
+        assert_eq!(*unlock_with_recovery(&new.envelope, 2, &new.recovery_code).unwrap().to_bundle(), *old.keys.to_bundle());
     }
 
     #[test]
     fn rekey_enforces_password_policy() {
         let r = register(PW, fast()).unwrap();
-        let private = unlock_with_recovery(&r.envelope, &r.recovery_code).unwrap();
-        assert!(rekey(&private, "short", fast()).is_err());
+        let keys = unlock_with_recovery(&r.envelope, 1, &r.recovery_code).unwrap();
+        assert!(rekey(keys, "short", fast(), 2).is_err());
     }
 
     #[test]
@@ -275,13 +332,72 @@ mod tests {
         assert!(validate_kdf_params(&KdfParams { memory_kib: MAX_MEMORY_KIB + 1, ..ok }).is_err(), "DoS");
         assert!(validate_kdf_params(&KdfParams { parallelism: 0, ..ok }).is_err());
         let r = register(PW, fast()).unwrap();
-        assert!(unlock(&r.envelope, PW, &r.secret_key).is_err(), "weak params must be refused by unlock");
+        assert!(unlock(&r.envelope, 1, PW, &r.secret_key).is_err(), "weak params must be refused by unlock");
     }
 
     #[test]
     fn default_params_register_and_unlock() {
         let r = register(PW, KdfParams::default()).unwrap();
-        let sk = unlock(&r.envelope, PW, &r.secret_key).unwrap();
-        assert_eq!(BASE64.encode(&sk.public_key().to_bytes()), r.envelope.public_key);
+        let keys = unlock(&r.envelope, 1, PW, &r.secret_key).unwrap();
+        assert_eq!(BASE64.encode(&keys.public_key().to_bytes()), r.envelope.public_key);
+    }
+
+    // ---- F3：伺服器（或只有 token 的人）不能偽造、竄改或回滾 Account ----
+
+    #[test]
+    fn a_tampered_envelope_is_rejected() {
+        let r = register(PW, fast()).unwrap();
+        let vk = r.keys.verifying_key();
+        assert!(verify(&r.envelope, 1, &vk).is_ok());
+        // 簽章涵蓋每一個欄位：改任何一個都會失敗
+        let mut e = r.envelope.clone();
+        e.kdf_iterations += 1;
+        assert!(verify(&e, 1, &vk).is_err());
+        let mut e = r.envelope.clone();
+        e.kdf_salt = BASE64.encode(&[9u8; 16]);
+        assert!(verify(&e, 1, &vk).is_err());
+        let mut e = r.envelope.clone();
+        e.recovery_wrapped_private_key = r.envelope.encrypted_private_key.clone();
+        assert!(verify(&e, 1, &vk).is_err());
+        let mut e = r.envelope.clone();
+        e.signature = BASE64.encode(&[0u8; 64]);
+        assert!(unlock_unchecked(&e, 1, PW, &r.secret_key).is_err());
+    }
+
+    #[test]
+    fn rolled_back_or_replayed_versions_do_not_verify() {
+        let r = register(PW, fast()).unwrap();
+        // 版本 1 的簽章不能被當成版本 2（或相反）
+        assert!(unlock_unchecked(&r.envelope, 2, PW, &r.secret_key).is_err());
+        assert!(verify(&r.envelope, 1, &r.keys.verifying_key()).is_ok());
+    }
+
+    #[test]
+    fn an_envelope_signed_by_someone_else_is_rejected() {
+        // 持有 token 的攻擊者用自己的金鑰造出一份合法簽章的 Envelope
+        let mallory = register(PW, fast()).unwrap();
+        let victim = register(PW, fast()).unwrap();
+        assert!(verify(&mallory.envelope, 1, &victim.keys.verifying_key()).is_err());
+        // 把受害者的密文放進攻擊者簽署的外殼，也無法通過受害者的驗證
+        let mut mixed = mallory.envelope.clone();
+        mixed.encrypted_private_key = victim.envelope.encrypted_private_key.clone();
+        assert!(verify(&mixed, 1, &victim.keys.verifying_key()).is_err());
+    }
+
+    // ---- F10：Master Password 先做 NFKC 正規化 ----
+
+    #[test]
+    fn password_is_normalized_so_input_methods_do_not_matter() {
+        let nfc = "caf\u{e9}-password-1";
+        let nfd = "cafe\u{301}-password-1";
+        let fullwidth = "ＰＡＳＳＷＯＲＤ-12345";
+        let halfwidth = "PASSWORD-12345";
+        assert_ne!(nfc.as_bytes(), nfd.as_bytes());
+        let r = register(nfc, fast()).unwrap();
+        assert!(unlock_unchecked(&r.envelope, 1, nfd, &r.secret_key).is_ok(), "NFC and NFD must be the same password");
+        let r = register(fullwidth, fast()).unwrap();
+        assert!(unlock_unchecked(&r.envelope, 1, halfwidth, &r.secret_key).is_ok(), "full-width and half-width must match");
+        // 真正不同的密碼仍然不同
+        assert!(unlock_unchecked(&r.envelope, 1, "PASSWORD-12346", &r.secret_key).is_err());
     }
 }

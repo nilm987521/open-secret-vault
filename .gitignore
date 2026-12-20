@@ -5,6 +5,8 @@ dev/plugins/
 # 切勿提交的機密：Emergency Kit、匯出或匯入用的明文檔、本機設定
 osv-emergency-kit*.txt
 *emergency-kit*.txt
+osv-recovery-code*.txt
+*recovery-code*.txt
 *.csv
 .env
 .env.*

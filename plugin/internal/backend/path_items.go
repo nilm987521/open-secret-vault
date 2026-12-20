@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -21,6 +22,8 @@ type itemVersion struct {
 	Deleted     bool      `json:"deleted"`
 	CreatedTime time.Time `json:"created_time"`
 	CreatedBy   string    `json:"created_by"`
+	PrevHash    []byte    `json:"prev_hash"`
+	Signature   []byte    `json:"signature"`
 }
 
 type itemHead struct {
@@ -28,6 +31,7 @@ type itemHead struct {
 	Deleted     bool      `json:"deleted"`
 	Size        int       `json:"size"`
 	UpdatedTime time.Time `json:"updated_time"`
+	RecordHash  []byte    `json:"record_hash"` // 最新版本簽章訊息的雜湊，下一版的 prev_hash 必須等於它
 }
 
 func itemHeadKey(vid, iid string) string { return "vaults/" + vid + "/items/" + iid + "/head" }
@@ -83,6 +87,8 @@ func (b *osvBackend) pathItem() *framework.Path {
 			"item_id":          itemIDField,
 			"envelope":         {Type: framework.TypeString, Description: "Item 的密文 Envelope（base64）。"},
 			"expected_version": {Type: framework.TypeInt, Description: "更新或刪除時必填；新增時不可帶。"},
+			"prev_hash":        {Type: framework.TypeString, Description: "前一版簽章訊息的 SHA-256（base64，32 bytes）；第一版為全零。"},
+			"signature":        signatureField,
 			"version":          {Type: framework.TypeInt, Description: "讀取時指定版本；預設為最新。"},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
@@ -155,13 +161,32 @@ func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vi
 			return nil, logical.CodedError(400, err.Error())
 		}
 	}
+	prev, err := decodeB64(d, "prev_hash", hashLen)
+	if err != nil || len(prev) != hashLen {
+		return nil, logical.CodedError(400, "prev_hash must be 32 bytes")
+	}
+	want := head.RecordHash
+	if !exists {
+		want = make([]byte, hashLen)
+	}
+	if !bytes.Equal(prev, want) {
+		return nil, conflict("prev_hash does not match the current head")
+	}
+	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
-	iv := &itemVersion{Version: head.Version + 1, Envelope: env, Deleted: deleted, CreatedTime: now, CreatedBy: ent}
+	iv := &itemVersion{Version: head.Version + 1, Envelope: env, Deleted: deleted, CreatedTime: now, CreatedBy: ent, PrevHash: prev}
+	msg := itemMessage(vid, iid, iv.Version, prev, env, deleted, ent)
+	if iv.Signature, err = requireSignature(d, pub, msg); err != nil {
+		return nil, err
+	}
 	// 先寫版本再更新 head：中途失敗時 head 仍指向舊版本，重試不會留下不一致。
 	if err := putJSON(ctx, req.Storage, itemVersionKey(vid, iid, iv.Version), iv); err != nil {
 		return nil, err
 	}
-	if err := putJSON(ctx, req.Storage, itemHeadKey(vid, iid), &itemHead{Version: iv.Version, Deleted: deleted, Size: len(env), UpdatedTime: now}); err != nil {
+	if err := putJSON(ctx, req.Storage, itemHeadKey(vid, iid), &itemHead{Version: iv.Version, Deleted: deleted, Size: len(env), UpdatedTime: now, RecordHash: sha(msg)}); err != nil {
 		return nil, err
 	}
 	return iv, nil
@@ -230,5 +255,8 @@ func itemResponse(iv *itemVersion) *logical.Response {
 		"deleted":      iv.Deleted,
 		"created_time": iv.CreatedTime.Format(time.RFC3339),
 		"created_by":   iv.CreatedBy,
+		"signer":       iv.CreatedBy,
+		"prev_hash":    base64.StdEncoding.EncodeToString(iv.PrevHash),
+		"signature":    base64.StdEncoding.EncodeToString(iv.Signature),
 	}}
 }

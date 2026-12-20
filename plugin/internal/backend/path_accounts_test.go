@@ -20,7 +20,7 @@ func b64(n int, fill byte) string {
 
 func validAccount() map[string]interface{} {
 	return map[string]interface{}{
-		"schema_version":               1,
+		"schema_version":               accountSchemaVersion,
 		"public_key":                   b64(32, 1),
 		"encrypted_private_key":        b64(72, 2),
 		"recovery_wrapped_private_key": b64(72, 3),
@@ -33,6 +33,7 @@ func validAccount() map[string]interface{} {
 
 func do(t *testing.T, b logical.Backend, s logical.Storage, op logical.Operation, entity string, data map[string]interface{}) (*logical.Response, error) {
 	t.Helper()
+	autosign(t, b, s, op, entity, "accounts/me", data)
 	return b.HandleRequest(context.Background(), &logical.Request{
 		Operation: op, Path: "accounts/me", Storage: s, EntityID: entity, Data: data,
 	})
@@ -129,15 +130,15 @@ func TestAccountDoubleRegisterRejected(t *testing.T) {
 
 func TestAccountValidation(t *testing.T) {
 	cases := map[string]func(m map[string]interface{}){
-		"missing public_key":     func(m map[string]interface{}) { delete(m, "public_key") },
-		"short public_key":       func(m map[string]interface{}) { m["public_key"] = b64(31, 1) },
-		"not base64":             func(m map[string]interface{}) { m["kdf_salt"] = "%%%" },
-		"bad salt length":        func(m map[string]interface{}) { m["kdf_salt"] = b64(8, 1) },
-		"oversized blob":         func(m map[string]interface{}) { m["encrypted_private_key"] = b64(maxBlobLen+1, 1) },
-		"zero iterations":        func(m map[string]interface{}) { m["kdf_iterations"] = 0 },
-		"huge memory":            func(m map[string]interface{}) { m["kdf_memory_kib"] = maxKDFMemoryKiB + 1 },
-		"memory below 8*p":       func(m map[string]interface{}) { m["kdf_memory_kib"] = 8; m["kdf_parallelism"] = 4 },
-		"unknown schema_version": func(m map[string]interface{}) { m["schema_version"] = 2 },
+		"missing public_key": func(m map[string]interface{}) { delete(m, "public_key") },
+		"short public_key":   func(m map[string]interface{}) { m["public_key"] = b64(31, 1) },
+		"not base64":         func(m map[string]interface{}) { m["kdf_salt"] = "%%%" },
+		"bad salt length":    func(m map[string]interface{}) { m["kdf_salt"] = b64(8, 1) },
+		"oversized blob":     func(m map[string]interface{}) { m["encrypted_private_key"] = b64(maxBlobLen+1, 1) },
+		"zero iterations":    func(m map[string]interface{}) { m["kdf_iterations"] = 0 },
+		"huge memory":        func(m map[string]interface{}) { m["kdf_memory_kib"] = maxKDFMemoryKiB + 1 },
+		"memory below 8*p":   func(m map[string]interface{}) { m["kdf_memory_kib"] = 8; m["kdf_parallelism"] = 4 },
+		"old schema_version": func(m map[string]interface{}) { m["schema_version"] = 1 },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

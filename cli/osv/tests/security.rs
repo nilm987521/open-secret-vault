@@ -1,7 +1,7 @@
 //! 安全審查（.scratch/security-review-1/report.md）發現的問題對應的回歸測試。
 //! 標為 `#[ignore]` 的是尚未修復的問題：修好之後移除 `ignore`，它們就會變成一般測試。
 
-use osv::api::Api;
+use osv::{api::Api, keys::AccountKeys, vault};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -67,7 +67,10 @@ fn f4_get_does_not_follow_redirects_or_leak_the_token() {
 fn f4_put_does_not_follow_redirects_or_leak_the_token() {
     let (a, rx) = redirecting_pair();
     let api = Api::new(&a, "osv", "s.SECRETTOKEN".into());
-    assert!(api.create_vault(&"0".repeat(32), "bWV0YQ==", "a2V5").is_err());
+    let keys = AccountKeys::generate().unwrap();
+    let id = vault::new_id().unwrap();
+    let v = vault::create(&keys, "me", &id, "x").unwrap();
+    assert!(api.create_vault(&id, &v).is_err());
     assert_nothing_reached_second_host(rx);
 }
 
@@ -79,15 +82,15 @@ fn f4_oidc_login_does_not_follow_redirects() {
     assert_nothing_reached_second_host(rx);
 }
 
-/// F1：只知道公鑰的人（伺服器）不能憑空造出客戶端會接受的 Vault。修復後這個測試應該通過。
+/// F1：只知道公鑰的人（伺服器）不能憑空造出客戶端會接受的 Vault。
 #[test]
-#[ignore = "F1 not fixed yet: vault keys are wrapped without sender authentication"]
 fn f1_forged_vault_is_rejected() {
-    use crypto::wrap;
-    let (private, public) = wrap::generate_keypair();
-    let server_view_of_public_key = wrap::PublicKey::from_bytes(&public.to_bytes()).unwrap();
-    let vault_id = osv::vault::new_id().unwrap();
-    // 伺服器端的偽造：只用公鑰
-    let (meta, wrapped) = osv::vault::create(&server_view_of_public_key, &vault_id, "Personal").unwrap();
-    assert!(osv::vault::open(&private, &vault_id, &meta, &wrapped).is_err(), "a vault the owner never created was accepted");
+    let victim = AccountKeys::generate().unwrap();
+    let id = vault::new_id().unwrap();
+    // 伺服器知道受害者的公鑰，但沒有受害者的簽章金鑰：用自己的金鑰造一個，並把 Vault Key 包給受害者的公鑰
+    let server = AccountKeys::generate().unwrap();
+    let mut forged = vault::create(&server, "me", &id, "Personal").unwrap();
+    forged.members[0].wrapped_vault_key = crypto::wrap::wrap_key(&victim.public_key(), b"anything", &crypto::SymmetricKey::generate().unwrap()).unwrap();
+    forged.signature = server.signing.sign(&forged.message(&id)).to_vec();
+    assert!(vault::open(&victim, "me", &id, &forged).is_err(), "a vault the owner never created was accepted");
 }

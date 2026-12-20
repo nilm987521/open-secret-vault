@@ -1,5 +1,5 @@
 //! 產生 `testvectors/*.json`。執行：`cargo run -p crypto --example gen_vectors`
-use crypto::{SymmetricKey, aead, kdf::{self, KdfParams}};
+use crypto::{SymmetricKey, aead, kdf::{self, KdfParams}, sign::{self, Member, SigningKey}};
 use std::fs;
 
 fn main() {
@@ -35,4 +35,67 @@ fn main() {
         }));
     }
     fs::write(format!("{dir}/aead.json"), serde_json::to_string_pretty(&aead_cases).unwrap() + "\n").unwrap();
+
+    // 簽章向量：Ed25519 是確定性的，所以簽章也固定。外掛（Go）以同樣的輸入重建訊息並驗證。
+    let key = SigningKey::from_seed(&core::array::from_fn::<u8, 32, _>(|i| 0x40 + i as u8)).unwrap();
+    let pk = key.verifying_key().to_bytes();
+    let vid = "0123456789abcdef0123456789abcdef";
+    let iid = "fedcba9876543210fedcba9876543210";
+    let ent = "entity-1111";
+    let b = |n: u8, len: usize| -> Vec<u8> { (0..len).map(|i| n.wrapping_add(i as u8)).collect() };
+    let mut sig_cases = vec![];
+    let mut push = |name: &str, msg: Vec<u8>, extra: serde_json::Value| {
+        let mut v = serde_json::json!({
+            "name": name,
+            "signing_public_key_hex": hex::encode(pk),
+            "message_hex": hex::encode(&msg),
+            "signature_hex": hex::encode(key.sign(&msg)),
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        sig_cases.push(v);
+    };
+
+    let (epk, rpk, pubk, salt) = (b(1, 72), b(2, 80), b(3, 32), b(4, 16));
+    let acct = sign::AccountRecord {
+        version: 3, schema_version: 2, public_key: &pubk, signing_public_key: &pk, encrypted_private_key: &epk,
+        recovery_wrapped_private_key: &rpk, kdf_salt: &salt, kdf_memory_kib: 65536, kdf_iterations: 3, kdf_parallelism: 4,
+    };
+    push("account", sign::account_message(&acct), serde_json::json!({
+        "kind": "account", "version": 3, "schema_version": 2,
+        "public_key_hex": hex::encode(&pubk), "encrypted_private_key_hex": hex::encode(&epk),
+        "recovery_wrapped_private_key_hex": hex::encode(&rpk), "kdf_salt_hex": hex::encode(&salt),
+        "kdf_memory_kib": 65536, "kdf_iterations": 3, "kdf_parallelism": 4,
+    }));
+
+    let (meta, wk1, wk2) = (b(9, 40), b(10, 60), b(11, 60));
+    let members = [Member { entity: "entity-2222", role: "reader", wrapped_vault_key: &wk2 }, Member { entity: ent, role: "owner", wrapped_vault_key: &wk1 }];
+    let md = sign::members_digest(&members);
+    push("vault", sign::vault_message(vid, 2, &meta, &md, ent), serde_json::json!({
+        "kind": "vault", "vault_id": vid, "version": 2, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
+        "members": [
+            {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2)},
+            {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1)},
+        ],
+        "members_digest_hex": hex::encode(md),
+    }));
+    push("vault_delete", sign::vault_delete_message(vid, 5, ent), serde_json::json!({
+        "kind": "vault_delete", "vault_id": vid, "expected_version": 5, "signer": ent,
+    }));
+
+    let env = b(20, 100);
+    let zero = [0u8; 32];
+    let m1 = sign::item_message(vid, iid, 1, &zero, &env, false, ent);
+    let h1 = sign::record_hash(&m1);
+    push("item_first", m1, serde_json::json!({
+        "kind": "item", "vault_id": vid, "item_id": iid, "version": 1, "prev_hash_hex": hex::encode(zero),
+        "envelope_hex": hex::encode(&env), "deleted": false, "signer": ent,
+    }));
+    let m2 = sign::item_message(vid, iid, 2, &h1, &[], true, ent);
+    push("item_tombstone", m2.clone(), serde_json::json!({
+        "kind": "item", "vault_id": vid, "item_id": iid, "version": 2, "prev_hash_hex": hex::encode(h1),
+        "envelope_hex": "", "deleted": true, "signer": ent, "record_hash_hex": hex::encode(sign::record_hash(&m2)),
+    }));
+    fs::write(format!("{dir}/signing.json"), serde_json::to_string_pretty(&sig_cases).unwrap() + "\n").unwrap();
 }

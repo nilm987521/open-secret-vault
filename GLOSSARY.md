@@ -63,7 +63,7 @@ _Avoid_: Data key
 _Avoid_: Backup code, reset code
 
 **Emergency Kit**:
-註冊時產生、可列印的檔案，內含 **Secret Key**（與 **Recovery Code**），由使用者自行保管。
+註冊時產生、可列印的檔案，內含 **Secret Key**，由使用者自行保管。**Recovery Code** 另存於一份獨立的檔案，兩者不應放在一起。
 _Avoid_: Backup file
 
 **Account Unlock Key**:
@@ -74,6 +74,15 @@ _Avoid_: Backup file
 
 **Vault Key**:
 加密某個 **Vault** 內容的對稱金鑰。每位成員各有一份以其 **Account Key Pair** 公鑰包裝的副本，即使目前只有一位成員。
+
+**Signing Key**:
+**Account** 專用的簽章金鑰對，與 **Account Key Pair** 分開。私鑰跟 **Account Key Pair** 的私鑰一起加密存放，公鑰存於 **OpenBao**。所有寫入都要用它簽章。
+
+**Signed Record**:
+帶有 **Signing Key** 簽章的儲存紀錄（**Account**、**Vault**、**Version**、刪除標記）。**OpenBao** 外掛拒絕沒有有效簽章的寫入，**CLI** 讀取時再驗一次，不信任伺服器。
+
+**Seen-state**:
+**CLI** 在本機記錄的「每筆紀錄見過的最高版本與雜湊」，用來發現伺服器回滾或對不同裝置呈現不同內容。新裝置沒有 **Seen-state**，第一次讀取只能信任伺服器。
 
 ### 存取
 

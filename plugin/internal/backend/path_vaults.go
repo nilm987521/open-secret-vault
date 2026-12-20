@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/base64"
+	"sort"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -18,6 +19,8 @@ type vault struct {
 	Version     int                    `json:"version"`
 	Metadata    []byte                 `json:"encrypted_metadata"`
 	Members     map[string]vaultMember `json:"members"`
+	Signer      string                 `json:"signer"`
+	Signature   []byte                 `json:"signature"`
 	CreatedTime time.Time              `json:"created_time"`
 	UpdatedTime time.Time              `json:"updated_time"`
 }
@@ -59,6 +62,7 @@ func (b *osvBackend) pathVault() *framework.Path {
 			"encrypted_metadata": {Type: framework.TypeString, Description: "以 Vault Key 加密的 Vault 名稱等資料（base64）。"},
 			"wrapped_vault_key":  {Type: framework.TypeString, Description: "以建立者公鑰包裝的 Vault Key（base64）；僅建立時使用。"},
 			"expected_version":   {Type: framework.TypeInt, Description: "更新或刪除時必填，必須等於目前的 version。"},
+			"signature":          signatureField,
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.UpdateOperation: &framework.PathOperation{Callback: b.vaultWrite, Summary: "建立 Vault，或更新其加密 metadata。"},
@@ -105,6 +109,10 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	vid := d.Get("vault_id").(string)
 	defer b.locks.lock(vid)()
 
+	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := decodeB64(d, "encrypted_metadata", maxVaultMetaLen)
 	if err != nil {
 		return badRequest(err.Error())
@@ -128,8 +136,12 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 			Version:     1,
 			Metadata:    meta,
 			Members:     map[string]vaultMember{ent: {Role: "owner", WrappedVaultKey: wk}},
+			Signer:      ent,
 			CreatedTime: now,
 			UpdatedTime: now,
+		}
+		if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, ent)); err != nil {
+			return nil, err
 		}
 		if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
 			return nil, err
@@ -156,6 +168,10 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	}
 	v.Metadata = meta
 	v.Version++
+	v.Signer = ent
+	if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, ent)); err != nil {
+		return nil, err
+	}
 	v.UpdatedTime = now
 	if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
 		return nil, err
@@ -188,6 +204,13 @@ func (b *osvBackend) vaultDelete(ctx context.Context, req *logical.Request, d *f
 	if exp.(int) != v.Version {
 		return nil, conflict("version conflict: current version is %d", v.Version)
 	}
+	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := requireSignature(d, pub, vaultDeleteMessage(vid, exp.(int), ent)); err != nil {
+		return nil, err
+	}
 	// 先移除成員索引，再清除所有資料；中途失敗時 Vault 對成員已不可見，重試可完成清理。
 	for member := range v.Members {
 		if err := req.Storage.Delete(ctx, membershipKey(member, vid)); err != nil {
@@ -201,7 +224,22 @@ func (b *osvBackend) vaultDelete(ctx context.Context, req *logical.Request, d *f
 }
 
 func vaultResponse(v *vault, ent string) *logical.Response {
+	members := []interface{}{}
+	ids := make([]string, 0, len(v.Members))
+	for id := range v.Members {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		members = append(members, map[string]interface{}{
+			"entity": id, "role": v.Members[id].Role,
+			"wrapped_vault_key": base64.StdEncoding.EncodeToString(v.Members[id].WrappedVaultKey),
+		})
+	}
 	return &logical.Response{Data: map[string]interface{}{
+		"members":            members,
+		"signer":             v.Signer,
+		"signature":          base64.StdEncoding.EncodeToString(v.Signature),
 		"version":            v.Version,
 		"encrypted_metadata": base64.StdEncoding.EncodeToString(v.Metadata),
 		"wrapped_vault_key":  base64.StdEncoding.EncodeToString(v.Members[ent].WrappedVaultKey),

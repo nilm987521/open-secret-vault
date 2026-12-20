@@ -41,3 +41,44 @@ fn aead_vectors() {
         assert_eq!(pt, h(&c, "plaintext_hex"));
     }
 }
+
+#[test]
+fn signing_vectors() {
+    use crypto::sign::{self, Member, VerifyingKey};
+    for c in load("signing.json") {
+        let name = c["name"].as_str().unwrap();
+        let s = |k: &str| c[k].as_str().unwrap().to_string();
+        let u = |k: &str| c[k].as_u64().unwrap();
+        let vk = VerifyingKey::from_bytes(&h(&c, "signing_public_key_hex")).unwrap();
+        let msg = match c["kind"].as_str().unwrap() {
+            "account" => {
+                let (a, b, p, salt) = (h(&c, "encrypted_private_key_hex"), h(&c, "recovery_wrapped_private_key_hex"), h(&c, "public_key_hex"), h(&c, "kdf_salt_hex"));
+                sign::account_message(&sign::AccountRecord {
+                    version: u("version"), schema_version: u("schema_version"), public_key: &p, signing_public_key: &vk.to_bytes(),
+                    encrypted_private_key: &a, recovery_wrapped_private_key: &b, kdf_salt: &salt,
+                    kdf_memory_kib: u("kdf_memory_kib"), kdf_iterations: u("kdf_iterations"), kdf_parallelism: u("kdf_parallelism"),
+                })
+            }
+            "vault" => {
+                let wrapped: Vec<(String, String, Vec<u8>)> = c["members"].as_array().unwrap().iter()
+                    .map(|m| (m["entity"].as_str().unwrap().into(), m["role"].as_str().unwrap().into(), hex::decode(m["wrapped_vault_key_hex"].as_str().unwrap()).unwrap()))
+                    .collect();
+                let ms: Vec<Member> = wrapped.iter().map(|(e, r, w)| Member { entity: e, role: r, wrapped_vault_key: w }).collect();
+                let md = sign::members_digest(&ms);
+                assert_eq!(hex::encode(md), s("members_digest_hex"), "{name}");
+                sign::vault_message(&s("vault_id"), u("version"), &h(&c, "encrypted_metadata_hex"), &md, &s("signer"))
+            }
+            "vault_delete" => sign::vault_delete_message(&s("vault_id"), u("expected_version"), &s("signer")),
+            "item" => {
+                let prev: [u8; 32] = h(&c, "prev_hash_hex").try_into().unwrap();
+                sign::item_message(&s("vault_id"), &s("item_id"), u("version"), &prev, &h(&c, "envelope_hex"), c["deleted"].as_bool().unwrap(), &s("signer"))
+            }
+            k => panic!("unknown kind {k}"),
+        };
+        assert_eq!(hex::encode(&msg), s("message_hex"), "{name}: message encoding changed");
+        vk.verify(&msg, &h(&c, "signature_hex")).unwrap_or_else(|_| panic!("{name}: signature invalid"));
+        if let Some(rh) = c.get("record_hash_hex") {
+            assert_eq!(hex::encode(sign::record_hash(&msg)), rh.as_str().unwrap(), "{name}");
+        }
+    }
+}

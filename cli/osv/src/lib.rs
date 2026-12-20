@@ -6,6 +6,8 @@ pub mod api;
 pub mod config;
 pub mod import;
 pub mod item;
+pub mod keys;
+pub mod seen;
 pub mod keystore;
 pub mod oidc;
 pub mod kit;

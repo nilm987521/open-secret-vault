@@ -3,6 +3,7 @@
 pub mod aead;
 pub mod codes;
 pub mod kdf;
+pub mod sign;
 pub mod wrap;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};

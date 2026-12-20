@@ -33,7 +33,12 @@ export OSV_TOKEN
 PW="e2e test master password"
 
 echo "register / unlock"
-echo "$PW" | $B register --password-stdin --kit-path "$W/kit.txt" >/dev/null
+echo "$PW" | $B register --password-stdin --kit-path "$W/kit.txt" --recovery-path "$W/rc.txt" >/dev/null
+# F8：Recovery Code 與 Secret Key 在不同的檔案，兩者都是私人檔案
+grep -q 'OSV1-' "$W/kit.txt" && ! grep -q 'OSVR1' "$W/kit.txt" || fail "the kit must hold only the Secret Key"
+grep -q 'OSVR1-' "$W/rc.txt" && ! grep -q 'OSV1-' "$W/rc.txt" || fail "the recovery sheet must hold only the Recovery Code"
+[ "$(stat -c %a "$W/kit.txt")" = 600 ] && [ "$(stat -c %a "$W/rc.txt")" = 600 ] || fail "sheets are not private"
+echo "$PW" | $B register --password-stdin --kit-path "$W/same.txt" --recovery-path "$W/same.txt" >/dev/null 2>&1 && fail "kit and recovery code may not share a file"
 echo "$PW" | $B unlock --password-stdin >/dev/null
 $B vault create Personal >/dev/null
 $B vault create Personal 2>/dev/null && fail "duplicate vault name accepted"
@@ -94,16 +99,16 @@ $B run -- touch "$W/ran" || fail "run without references must work while locked"
 echo "$PW" | $B unlock --password-stdin >/dev/null
 
 echo "recovery"
-OLD_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit.txt"); OLD_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/kit.txt")
+OLD_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit.txt"); OLD_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/rc.txt")
 NEW_PW="brand new master password"
 BAD_RC="OSVR1-AAAAAA-AAAAAA-AAAAAA-AAAAAA-AA"
-printf '%s\n%s\n' "$BAD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit-bad.txt" >/dev/null 2>&1 && fail "recovery accepted a wrong code"
-[ ! -e "$W/kit-bad.txt" ] || fail "kit written for a failed recovery"
+printf '%s\n%s\n' "$BAD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit-bad.txt" --recovery-path "$W/rc-bad.txt" >/dev/null 2>&1 && fail "recovery accepted a wrong code"
+[ ! -e "$W/kit-bad.txt" ] && [ ! -e "$W/rc-bad.txt" ] || fail "kit written for a failed recovery"
 $B lock >/dev/null; echo "$PW" | $B unlock --password-stdin >/dev/null || fail "failed recovery changed the account"
 $B lock >/dev/null
-printf '%s\n%s\n' "$OLD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit2.txt" >/dev/null || fail "recovery failed"
+printf '%s\n%s\n' "$OLD_RC" "$NEW_PW" | $B recover --stdin --kit-path "$W/kit2.txt" --recovery-path "$W/rc2.txt" >/dev/null || fail "recovery failed"
 [ "$(stat -c %a "$W/kit2.txt")" = 600 ] || fail "new kit not private"
-NEW_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit2.txt"); NEW_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/kit2.txt")
+NEW_SK=$(grep -o 'OSV1-[A-Z0-9-]*' "$W/kit2.txt"); NEW_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/rc2.txt")
 [ "$NEW_SK" != "$OLD_SK" ] && [ "$NEW_RC" != "$OLD_RC" ] || fail "Secret Key or Recovery Code not rotated"
 [ "$($B read 'op://Personal/DB%20Prod/username')" = dbuser ] || fail "vault unreadable after recovery (agent was unlocked by recover)"
 $B lock >/dev/null
@@ -114,7 +119,7 @@ printf '%s\n%s\n' "$NEW_PW" "$OLD_SK" | $B unlock --password-stdin >/dev/null 2>
 printf '%s\n%s\n' "$NEW_PW" "$NEW_SK" | $B unlock --password-stdin >/dev/null || fail "new credentials do not unlock"
 [ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "vault content unreadable with new credentials"
 $B lock >/dev/null
-printf '%s\n%s\n' "$OLD_RC" "another new password" | $B recover --stdin --kit-path "$W/kit3.txt" >/dev/null 2>&1 && fail "old Recovery Code still works"
+printf '%s\n%s\n' "$OLD_RC" "another new password" | $B recover --stdin --kit-path "$W/kit3.txt" --recovery-path "$W/rc3.txt" >/dev/null 2>&1 && fail "old Recovery Code still works"
 PW="$NEW_PW"; echo "$PW" | $B unlock --password-stdin >/dev/null
 # 另一台裝置存的是舊的 Secret Key：一般 unlock 失敗，--ask-secret-key 改輸入新的後成功並覆蓋舊值
 $B lock >/dev/null
@@ -155,5 +160,53 @@ $B item get personal Router | grep -q 'tags: imported' || fail "tag missing"
 OUT=$($B import csv "$W/in.csv" --vault personal)
 [[ "$OUT" == *"0 item(s) to import, 3 duplicate(s) skipped"* ]] || fail "re-import not idempotent: $OUT"
 [ "$($B item list personal | wc -l)" = "$((BEFORE + 3))" ] || fail "re-import created duplicates"
+
+# ---- ADR-0004：只有 token（沒有簽章金鑰）的人不能寫入任何東西 ----
+echo "token-only attacker"
+TH="X-Vault-Token: $OSV_TOKEN"
+# 攻擊必須因為「簽章」被拒絕，而不是因為請求格式錯誤（那樣就什麼也沒證明）
+attack() { # attack <描述> curl 參數…
+  local what=$1; shift
+  local out; out=$(curl -s -w '\n%{http_code}' -H "$TH" "$@")
+  local code=${out##*$'\n'}
+  [[ "$code" == 4* ]] || fail "$what: expected a 4xx, got $code: $out"
+  [[ "$out" == *signature* ]] || fail "$what: rejected, but not for the signature: $out"
+}
+ACCT=$(curl -sf -H "$TH" "$A/osv/accounts/me" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)['data']
+d['encrypted_private_key']=d['recovery_wrapped_private_key']   # 想把受害者的私鑰換掉
+for k in ('version','entity_id','created_time','updated_time'): d.pop(k)
+d['expected_version']=2
+d['signature']='A'*86+'=='
+print(json.dumps(d))")
+attack "account overwrite with a bad signature" -X PUT "$A/osv/accounts/me" -d "$ACCT"
+NOSIG=$(echo "$ACCT" | python3 -c "import json,sys;d=json.load(sys.stdin);d.pop('signature');print(json.dumps(d))")
+attack "account overwrite without a signature" -X PUT "$A/osv/accounts/me" -d "$NOSIG"
+VID=$($B vault list | head -1 | cut -d' ' -f1)
+VV=$(curl -sf -H "$TH" "$A/osv/vaults/$VID" | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['version'])")
+attack "vault delete without a signature" -X DELETE "$A/osv/vaults/$VID?expected_version=$VV"
+attack "vault delete with a bad signature" -X DELETE "$A/osv/vaults/$VID?expected_version=$VV&signature=$(printf 'A%.0s' {1..86})%3D%3D"
+FID=$(python3 -c "print('f'*32)")
+attack "item write with a bad signature" -X PUT "$A/osv/vaults/$VID/items/$FID" -d "{\"envelope\":\"AAAA\",\"prev_hash\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(32)).decode())")\",\"signature\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(64)).decode())")\"}"
+[ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data changed by the token-only attacker"
+echo "$PW" | ( $B lock >/dev/null; $B unlock --password-stdin >/dev/null ) || fail "account no longer unlocks after the attack attempts"
+
+# ---- 回滾與狀態管理：本機記錄見過的版本，伺服器回報較舊的版本會被拒絕 ----
+echo "seen-state"
+$B verify personal | grep -q "all signatures and hash chains valid" || fail "verify failed on an honest server"
+SF=$(ls "$W"/data/state/*.json)
+[ "$(stat -c %a "$SF")" = 600 ] || fail "state file is not private"
+cp "$SF" "$W/state.bak"
+python3 - "$SF" <<'PY'
+import json,sys
+p=sys.argv[1]; d=json.load(open(p))
+for m in d['items'].values(): m['version']+=5          # 假裝見過更新的版本（等同伺服器之後回滾）
+json.dump(d,open(p,'w'))
+PY
+OUT=$($B item list personal 2>&1) && fail "rollback not detected"
+[[ "$OUT" == *rollback* ]] || fail "wrong error for rollback: $OUT"
+$B state reset >/dev/null
+$B item list personal >/dev/null || fail "reading after state reset failed"
 
 echo "OK"

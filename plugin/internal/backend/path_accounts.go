@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
 	"time"
@@ -25,6 +26,8 @@ type account struct {
 	SchemaVersion    int       `json:"schema_version"`
 	Version          int       `json:"version"`
 	PublicKey        []byte    `json:"public_key"`
+	SigningPublicKey []byte    `json:"signing_public_key"`
+	Signature        []byte    `json:"signature"`
 	EncryptedPrivKey []byte    `json:"encrypted_private_key"`
 	RecoveryPrivKey  []byte    `json:"recovery_wrapped_private_key"`
 	KDFSalt          []byte    `json:"kdf_salt"`
@@ -39,8 +42,10 @@ func (b *osvBackend) pathAccounts() *framework.Path {
 	return &framework.Path{
 		Pattern: "accounts/me",
 		Fields: map[string]*framework.FieldSchema{
-			"schema_version":               {Type: framework.TypeInt, Description: "Envelope 格式版本，目前為 1。", Default: 1},
+			"schema_version":               {Type: framework.TypeInt, Description: "Envelope 格式版本，目前為 2。", Default: accountSchemaVersion},
 			"public_key":                   {Type: framework.TypeString, Description: "Account Key Pair 的公鑰（base64，32 bytes）。"},
+			"signing_public_key":           {Type: framework.TypeString, Description: "Signing Key 的 Ed25519 公鑰（base64，32 bytes）。"},
+			"signature":                    signatureField,
 			"encrypted_private_key":        {Type: framework.TypeString, Description: "以 Account Unlock Key 加密的私鑰（base64）。"},
 			"recovery_wrapped_private_key": {Type: framework.TypeString, Description: "以 Recovery Key 加密的私鑰（base64）。"},
 			"kdf_salt":                     {Type: framework.TypeString, Description: "Argon2id 的 salt（base64，16 bytes）。"},
@@ -112,6 +117,9 @@ func fillAccount(d *framework.FieldData, a *account) error {
 	if a.PublicKey, err = decodeBlob(d, "public_key", publicKeyLen); err != nil {
 		return err
 	}
+	if a.SigningPublicKey, err = decodeBlob(d, "signing_public_key", ed25519.PublicKeySize); err != nil {
+		return err
+	}
 	if a.EncryptedPrivKey, err = decodeBlob(d, "encrypted_private_key", 0); err != nil {
 		return err
 	}
@@ -122,7 +130,7 @@ func fillAccount(d *framework.FieldData, a *account) error {
 		return err
 	}
 	a.SchemaVersion = d.Get("schema_version").(int)
-	if a.SchemaVersion != 1 {
+	if a.SchemaVersion != accountSchemaVersion {
 		return fmt.Errorf("unsupported schema_version")
 	}
 	a.KDFMemoryKiB = d.Get("kdf_memory_kib").(int)
@@ -165,15 +173,26 @@ func (b *osvBackend) accountWrite(ctx context.Context, req *logical.Request, d *
 			return logical.ErrorResponse("version conflict: current version is %d", a.Version), logical.ErrInvalidRequest
 		}
 	}
+	// 註冊由記錄內的新簽章金鑰自己簽（證明持有私鑰）；更新必須由「已儲存」的簽章金鑰簽，
+	// 只有 token 的人無法覆寫 Account。
+	verifier := a.SigningPublicKey
 	if err := fillAccount(d, a); err != nil {
 		return logical.ErrorResponse(err.Error()), logical.ErrInvalidRequest
 	}
 	a.Version++
+	if verifier == nil {
+		verifier = a.SigningPublicKey
+	}
+	sig, err := requireSignature(d, verifier, accountMessage(a))
+	if err != nil {
+		return nil, err
+	}
+	a.Signature = sig
 	a.UpdatedTime = now
 	if err := b.saveAccount(ctx, req.Storage, id, a); err != nil {
 		return nil, err
 	}
-	return accountResponse(a), nil
+	return accountResponse(a, id), nil
 }
 
 func (b *osvBackend) accountRead(ctx context.Context, req *logical.Request, _ *framework.FieldData) (*logical.Response, error) {
@@ -188,15 +207,20 @@ func (b *osvBackend) accountRead(ctx context.Context, req *logical.Request, _ *f
 	if a == nil {
 		return nil, nil
 	}
-	return accountResponse(a), nil
+	return accountResponse(a, id), nil
 }
 
-func accountResponse(a *account) *logical.Response {
+// accountResponse 附上呼叫者的 entity id：客戶端簽章訊息裡含 signer，而它沒有別的辦法知道自己的 entity id。
+// 這個值若被伺服器竄改，只會讓簽章驗證失敗（拒絕服務），不會讓任何東西被冒簽。
+func accountResponse(a *account, entityID string) *logical.Response {
 	enc := base64.StdEncoding.EncodeToString
 	return &logical.Response{Data: map[string]interface{}{
+		"entity_id":                    entityID,
 		"schema_version":               a.SchemaVersion,
 		"version":                      a.Version,
 		"public_key":                   enc(a.PublicKey),
+		"signing_public_key":           enc(a.SigningPublicKey),
+		"signature":                    enc(a.Signature),
 		"encrypted_private_key":        enc(a.EncryptedPrivKey),
 		"recovery_wrapped_private_key": enc(a.RecoveryPrivKey),
 		"kdf_salt":                     enc(a.KDFSalt),

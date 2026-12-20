@@ -18,16 +18,16 @@
 
 | # | 嚴重度 | 狀態 | 問題 | 位置 | 我查證 |
 |---|--------|------|------|------|--------|
-| F1 | High | open | Vault Key 的 HPKE 包裝沒有發送者認證，伺服器可偽造整個 Vault，掌控之後寫入的資料，並在 `read` 與 `run` 注入任意值 | `cli/crypto/src/wrap.rs`、`cli/osv/src/vault.rs`、`session.rs` | 否 |
-| F2 | High | open | 沒有回滾、刪除、隱藏偵測：密文綁定的是伺服器回報的版本號，`deleted` 旗標沒有認證 | `session.rs`、`api.rs` | 否 |
-| F3 | High | open | 只靠被盜的 token 就能覆寫 Account（不需證明持有私鑰）或硬刪 Vault 與全部歷史 | `plugin/internal/backend/path_accounts.go`、`path_vaults.go` | 否 |
+| F1 | High | fixed | Vault Key 的 HPKE 包裝沒有發送者認證，伺服器可偽造整個 Vault，掌控之後寫入的資料，並在 `read` 與 `run` 注入任意值 | `cli/crypto/src/wrap.rs`、`cli/osv/src/vault.rs`、`session.rs` | 否 |
+| F2 | High | partial | 沒有回滾、刪除、隱藏偵測：密文綁定的是伺服器回報的版本號，`deleted` 旗標沒有認證 | `session.rs`、`api.rs` | 否 |
+| F3 | High | fixed | 只靠被盜的 token 就能覆寫 Account（不需證明持有私鑰）或硬刪 Vault 與全部歷史 | `plugin/internal/backend/path_accounts.go`、`path_vaults.go` | 否 |
 | F4 | Medium | fixed | HTTP 客戶端預設跟隨轉址並把 `X-Vault-Token` 帶給任意主機；https 可被轉到 http | `cli/osv/src/api.rs`、`oidc.rs` | 是 |
 | F5 | Medium | open | agent 閒置計時用單調時鐘，系統休眠時不走 | `cli/osv/src/agent/server.rs` | 否 |
 | F6 | Medium | open | 註冊與復原的上傳失敗（含逾時）就刪除 Emergency Kit，可能永久鎖死 | `cli/osv/src/main.rs`（register、recover） | 是 |
 | F7 | Medium | fixed | `accounts/me` 的讀改寫沒有鎖，並行更新會 lost update | `path_accounts.go` | 是 |
-| F8 | Medium | open | Kit 把 Recovery Code 與 Secret Key 放同一張紙；Recovery Code 單獨就能解開私鑰；Kit 還建議寫下 Master Password | `cli/osv/src/kit.rs`、`cli/crypto/src/codes.rs` | 否 |
+| F8 | Medium | fixed | Kit 把 Recovery Code 與 Secret Key 放同一張紙；Recovery Code 單獨就能解開私鑰；Kit 還建議寫下 Master Password | `cli/osv/src/kit.rs`、`cli/crypto/src/codes.rs` | 否 |
 | F9 | Medium | fixed | `item get` 不遮蔽 `otp` 欄位 | `main.rs`（item get） | 是 |
-| F10 | Medium | open | Master Password 沒做 Unicode 正規化，換輸入法或平台可能解不開 | `cli/osv/src/account.rs` | 否 |
+| F10 | Medium | fixed | Master Password 沒做 Unicode 正規化，換輸入法或平台可能解不開 | `cli/osv/src/account.rs` | 否 |
 | F11 | Low | open | Vault、Item、版本數與總量沒有上限；OIDC role 不限網域時任何 Google 帳號都能消耗儲存；`LIST items` 有 N+1 讀取 | plugin 全部寫入路徑 | 否 |
 | F12 | Low | open | OIDC 本機 listener：任何本機請求帶 `?` 就會讓登入中止；只綁 IPv4 但 redirect 用 `localhost`；一次只處理一個連線 | `cli/osv/src/oidc.rs` | 否 |
 | F13 | Low | open | 伺服器可控的字串（Vault 名稱、tags、備註、網址、`error` 參數）直接印出，可注入 ANSI 逃逸序列 | `oidc.rs`、`main.rs` | 否 |
@@ -40,14 +40,18 @@
 
 ### 各項說明與建議修法
 
-**F1 偽造 Vault。** HPKE Base 模式下，任何知道公鑰的人都能產生合法的包裝，而伺服器持有每個 Account 的公鑰。伺服器可自選 Vault Key，用它加密同名的 metadata，再用公鑰包裝，`vault::open` 會成功。真的 Vault 若仍在，同名比對會變成「多個符合」而 DoS。
+**F1 偽造 Vault。（已修復，ADR-0004）** HPKE Base 模式下，任何知道公鑰的人都能產生合法的包裝，而伺服器持有每個 Account 的公鑰。伺服器可自選 Vault Key，用它加密同名的 metadata，再用公鑰包裝，`vault::open` 會成功。真的 Vault 若仍在，同名比對會變成「多個符合」而 DoS。
 修法擇一：(A) 改用 HPKE Auth 模式，sender 為擁有者自己的 Account key，解開時要求 sender 公鑰等於自己；(B) 用私鑰導出 MAC key，對 `vault_id || wrapped_key || encrypted_metadata` 做 HMAC，由 CLI 驗證。共享階段需要真正的簽章（Ed25519 帳號簽章金鑰）。另可在本機記住已見過的 vault id，新出現的要警告。
 
-**F2 回滾與隱藏。** 任何曾經合法的舊版本，只要被標成伺服器自己報的版本號就會被接受。伺服器可回滾到已輪替的舊密碼（對 `osv run` 注入特別危險）、把 Item 標為已刪除、從 LIST 隱藏 Item 或 Vault、向不同客戶端呈現不同分支、回滾 Account Envelope。
-修法：Item 密文內放 `{item_id, version, prev_hash}` 形成 hash chain；本機保存每個 Vault 見過的最高版本與 head hash，收到較低版本就拒絕並警告；加密並簽署的 per-vault manifest，列出 Item id、最新版本與 tombstone 狀態；tombstone 內容要經過認證。可分階段，先做版本單調檢查。
+**F2 回滾與隱藏。（部分修復，ADR-0004）** 任何曾經合法的舊版本，只要被標成伺服器自己報的版本號就會被接受。伺服器可回滾到已輪替的舊密碼（對 `osv run` 注入特別危險）、把 Item 標為已刪除、從 LIST 隱藏 Item 或 Vault、向不同客戶端呈現不同分支、回滾 Account Envelope。
+實作結果見 `design-f1-f3.md`。
+修復後驗證：Rust 端 10 個不可信伺服器情境測試（`cli/osv/tests/signed_session.rs`，含變異測試確認拿掉驗證會失敗）、Go 端簽章測試與跨語言向量；`dev/e2e.sh` 用真實 OpenBao 驗證只有 token 的攻擊者寫不進去、回滾會被拒絕。
+殘餘風險：全新裝置沒有 Seen-state，無法發現整體回滾（有測試固定這個行為）；伺服器仍可隱藏「這台裝置沒見過的新 Item」（未做 per-vault manifest）。
+原始建議：Item 密文內放 `{item_id, version, prev_hash}` 形成 hash chain；本機保存每個 Vault 見過的最高版本與 head hash，收到較低版本就拒絕並警告；加密並簽署的 per-vault manifest，列出 Item id、最新版本與 tombstone 狀態；tombstone 內容要經過認證。可分階段，先做版本單調檢查。
 
-**F3 token 被盜的破壞力。** token 可能從 `OSV_TOKEN`、`/proc/<pid>/environ` 或 shell 歷史外洩。持有者可 `GET accounts/me` 取得 version，再用全新的私鑰與 Recovery 備份覆寫，受害者永久失去所有 Vault Key。`DELETE vaults/<id>` 帶 `expected_version` 即硬刪全部歷史。
-修法：Account 更新附上對舊公鑰有效的證明（由私鑰導出的簽章金鑰簽 `expected_version || 新 envelope 雜湊`，外掛驗證）；外掛保留 Account 與 Vault 的前 N 個版本（soft-delete 加保留期限）；Vault 刪除延遲生效，並把 `delete` 能力從一般 policy 拆出；縮短 token TTL。
+**F3 token 被盜的破壞力。（已修復，ADR-0004）** token 可能從 `OSV_TOKEN`、`/proc/<pid>/environ` 或 shell 歷史外洩。持有者可 `GET accounts/me` 取得 version，再用全新的私鑰與 Recovery 備份覆寫，受害者永久失去所有 Vault Key。`DELETE vaults/<id>` 帶 `expected_version` 即硬刪全部歷史。
+實作：所有寫入都要簽章，外掛以已註冊的簽章公鑰驗證。尚未做：保留前 N 個版本（soft-delete）、Vault 刪除延遲生效、縮短 token TTL；握有簽章金鑰的人（解鎖後的 agent）仍可刪除。
+原始建議：Account 更新附上對舊公鑰有效的證明（由私鑰導出的簽章金鑰簽 `expected_version || 新 envelope 雜湊`，外掛驗證）；外掛保留 Account 與 Vault 的前 N 個版本（soft-delete 加保留期限）；Vault 刪除延遲生效，並把 `delete` 能力從一般 policy 拆出；縮短 token TTL。
 
 **F4 轉址洩漏 token。（已修復）** ureq 預設最多跟隨 10 次轉址，且只移除 `Authorization`，不移除自訂標頭。PoC 中 A 轉址到 B，B 收到了 `x-vault-token`。PUT 與 DELETE 遇 301、302、303 會被改成 GET 並帶著 token 轉出。
 修法：兩個 agent 都設 `.max_redirects(0)`，並把 3xx 視為錯誤。
@@ -63,15 +67,15 @@
 修法：以 `acct:<entity>` 為鍵加鎖，並補並行測試。
 修復後驗證：新增 `TestAccountConcurrentWritersExactlyOneWins`（首次註冊與更新各 20 個並行請求）；把鎖拿掉時，首次註冊有 4 到 13 個請求同時成功，加上鎖後恰好 1 個，`-race` 通過。
 
-**F8 Kit 內容集中。** Kit 同時含 Secret Key 與 Recovery Code，偷到 Kit 加上伺服器存取（或備份）等於全部淪陷。1Password 的 Kit 只有 Secret Key。
+**F8 Kit 內容集中。（已修復）** Kit 同時含 Secret Key 與 Recovery Code，偷到 Kit 加上伺服器存取（或備份）等於全部淪陷。1Password 的 Kit 只有 Secret Key。
 修法：把 Recovery Code 分成獨立檔案或獨立頁；移除「寫下 Master Password」欄位；加上 `osv passwd` 讓使用者不必動用 Recovery Code 換密碼。
 
 **F9 OTP 不遮蔽。（已修復）** 只有 `FieldType::Concealed` 才遮蔽；`otpauth://…secret=` 是長期有效的 2FA 種子，會印在終端機與捲動緩衝區。
 修法：`Otp` 也遮蔽。
 修復後驗證：`dev/e2e.sh` 檢查預設遮蔽、`--reveal` 與 `--field` 仍可取得。
 
-**F10 Unicode。** `master_password.as_bytes()` 直接進 Argon2。同一密碼在 NFC 與 NFD、全形與半形下位元組不同。
-修法：KDF 前做 NFKC 正規化，並寫入 `schema_version`。既有資料是未正規化的，新版本要同時嘗試兩種；趁沒有真實使用者時改最便宜。
+**F10 Unicode。（已修復）** `master_password.as_bytes()` 直接進 Argon2。同一密碼在 NFC 與 NFD、全形與半形下位元組不同。
+修法：KDF 前做 NFKC 正規化，並寫入 `schema_version`。已在 schema v2 實作，NFC 與 NFD、全形與半形都有測試。既有資料是未正規化的，新版本要同時嘗試兩種；趁沒有真實使用者時改最便宜。
 
 **F11 無上限。** 每個 entity 可無限寫入 256 KiB 版本。
 修法：每個 entity 設 Vault、Item、版本數與總位元組上限；文件要求 OIDC role 設 `bound_claims`。

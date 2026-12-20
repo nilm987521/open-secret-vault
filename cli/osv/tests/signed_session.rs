@@ -1,0 +1,332 @@
+//! 不可信伺服器的情境測試（ADR-0004）：用一個假的 OpenBao 外掛（不驗證任何東西，並且可以被測試動手腳），
+//! 驗證客戶端自己能發現偽造、回滾與隱藏。外掛端的簽章驗證另有 Go 測試。
+
+use crypto::kdf::KdfParams;
+use data_encoding::BASE64;
+use osv::{
+    account,
+    api::Api,
+    item::{Field, FieldType, Item},
+    keys::AccountKeys,
+    seen::SeenState,
+    session::{ItemInfo, Session, VaultInfo},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+};
+
+const ENTITY: &str = "ent-1";
+
+#[derive(Default)]
+struct Store {
+    account: Value,
+    vaults: BTreeMap<String, Value>,
+    hidden_vaults: HashSet<String>,
+    /// (vault, item) -> 所有版本（版本 n 在索引 n-1）
+    items: BTreeMap<(String, String), Vec<Value>>,
+    hidden_items: HashSet<(String, String)>,
+    /// 若設定，GET 最新版本時回傳這個版本號的舊紀錄（伺服器回滾）
+    serve_version: BTreeMap<(String, String), usize>,
+}
+
+type Shared = Arc<Mutex<Store>>;
+
+fn serve(store: Shared) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { return };
+            let mut buf = vec![];
+            let mut tmp = [0u8; 4096];
+            let head_end = loop {
+                let n = c.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break None }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break Some(p + 4) }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            while buf.len() < head_end + len {
+                let n = c.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+            let mut first = head.lines().next().unwrap().split(' ');
+            let (method, target) = (first.next().unwrap().to_string(), first.next().unwrap().to_string());
+            let (status, data) = handle(&mut store.lock().unwrap(), &method, &target, &body);
+            let payload = if data.is_null() { String::new() } else { json!({"data": data}).to_string() };
+            let _ = write!(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+        }
+    });
+    addr
+}
+
+fn query(target: &str, key: &str) -> Option<String> {
+    target.split_once('?')?.1.split('&').find_map(|p| p.strip_prefix(&format!("{key}=")).map(String::from))
+}
+
+fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Value) {
+    let path = target.split('?').next().unwrap().trim_start_matches("/v1/osv/").trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+    let is_list = query(target, "list").is_some();
+    match (method, parts.as_slice()) {
+        ("GET", ["accounts", "me"]) => (200, st.account.clone()),
+        ("GET", ["vaults"]) if is_list => {
+            let keys: Vec<&String> = st.vaults.keys().filter(|k| !st.hidden_vaults.contains(*k)).collect();
+            (200, json!({"keys": keys}))
+        }
+        ("GET", ["vaults", id]) => match st.vaults.get(*id) {
+            Some(v) if !st.hidden_vaults.contains(*id) => (200, v.clone()),
+            _ => (404, Value::Null),
+        },
+        ("PUT", ["vaults", id]) => {
+            let (wk, meta, sig) = (body["wrapped_vault_key"].clone(), body["encrypted_metadata"].clone(), body["signature"].clone());
+            st.vaults.insert(
+                id.to_string(),
+                json!({"version": 1, "encrypted_metadata": meta, "signer": ENTITY, "signature": sig,
+                       "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk}]}),
+            );
+            (200, json!({"version": 1}))
+        }
+        ("GET", ["vaults", vid, "items"]) if is_list => {
+            let keys: Vec<&String> = st.items.iter()
+                .filter(|((v, i), recs)| v == vid && !st.hidden_items.contains(&(v.clone(), i.clone())) && recs.last().is_some_and(|r| r["deleted"] == false))
+                .map(|((_, i), _)| i).collect();
+            (200, json!({"keys": keys}))
+        }
+        ("GET", ["vaults", vid, "items", iid]) => {
+            let key = (vid.to_string(), iid.to_string());
+            let Some(recs) = st.items.get(&key) else { return (404, Value::Null) };
+            if let Some(n) = query(target, "version") {
+                return recs.get(n.parse::<usize>().unwrap() - 1).map(|r| (200, r.clone())).unwrap_or((404, Value::Null));
+            }
+            if st.hidden_items.contains(&key) { return (404, Value::Null) }
+            let rec = match st.serve_version.get(&key) { Some(n) => &recs[*n - 1], None => recs.last().unwrap() };
+            if rec["deleted"] == true { (404, Value::Null) } else { (200, rec.clone()) }
+        }
+        ("PUT", ["vaults", vid, "items", iid]) => {
+            let recs = st.items.entry((vid.to_string(), iid.to_string())).or_default();
+            let n = recs.len() + 1;
+            recs.push(json!({"version": n, "envelope": body["envelope"], "deleted": false, "prev_hash": body["prev_hash"], "signature": body["signature"], "signer": ENTITY}));
+            (200, json!({"version": n}))
+        }
+        ("DELETE", ["vaults", vid, "items", iid]) => {
+            let recs = st.items.get_mut(&(vid.to_string(), iid.to_string())).unwrap();
+            let n = recs.len() + 1;
+            let q = |k: &str| query(target, k).map(|v| v.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=")).unwrap_or_default();
+            recs.push(json!({"version": n, "envelope": "", "deleted": true, "prev_hash": q("prev_hash"), "signature": q("signature"), "signer": ENTITY}));
+            (200, Value::Null)
+        }
+        _ => (404, Value::Null),
+    }
+}
+
+struct Rig {
+    store: Shared,
+    addr: String,
+    keys: AccountKeys,
+}
+
+fn rig() -> Rig {
+    let reg = account::register("correct horse battery", KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 }).unwrap();
+    let mut acct = serde_json::to_value(&reg.envelope).unwrap();
+    acct["version"] = 1.into();
+    acct["entity_id"] = ENTITY.into();
+    let store: Shared = Arc::new(Mutex::new(Store { account: acct, ..Default::default() }));
+    let addr = serve(store.clone());
+    Rig { store, addr, keys: reg.keys }
+}
+
+impl Rig {
+    fn keys(&self) -> AccountKeys {
+        AccountKeys::from_bundle(&*self.keys.to_bundle()).unwrap()
+    }
+    /// 新的工作階段；`state` 是這個「裝置」的 Seen-state。
+    fn session(&self, state: SeenState) -> Session {
+        Session::with(Api::new(&self.addr, "osv", "token".into()), self.keys(), state).unwrap()
+    }
+}
+
+fn item(title: &str, password: &str) -> Item {
+    let mut it = Item::new(title, "login").unwrap();
+    it.set_field(Field { label: "password".into(), kind: FieldType::Concealed, value: password.into(), section: None });
+    it
+}
+
+fn password(i: &ItemInfo) -> String {
+    i.item.fields.iter().find(|f| f.label == "password").unwrap().value.clone()
+}
+
+fn setup() -> (Rig, Session, VaultInfo) {
+    let r = rig();
+    let s = r.session(SeenState::in_memory());
+    let id = s.create_vault("Personal").unwrap();
+    let v = s.resolve_vault(&id).unwrap();
+    (r, s, v)
+}
+
+fn err(r: anyhow::Result<impl Sized>) -> String {
+    format!("{:#}", r.err().expect("expected an error"))
+}
+
+#[test]
+fn honest_server_roundtrip_and_verify() {
+    let (_r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "one")).unwrap();
+    let a = s.resolve_item(&v, &id).unwrap();
+    assert_eq!(password(&a), "one");
+    s.update_item(&v, &id, &a, item("db", "two")).unwrap();
+    let b = s.resolve_item(&v, &id).unwrap();
+    assert_eq!((b.version, password(&b).as_str()), (2, "two"));
+    let id2 = s.create_item(&v, &item("other", "x")).unwrap();
+    let o = s.resolve_item(&v, &id2).unwrap();
+    s.delete_item(&v, &o).unwrap();
+    assert_eq!(s.items(&v).unwrap().len(), 1, "own deletion is not mistaken for hiding");
+    assert_eq!(s.verify_vault(&v).unwrap(), (1, 2));
+}
+
+/// F2：伺服器把最新版本換成舊的（舊密碼），見過較新版本的裝置必須發現。
+#[test]
+fn rollback_is_detected_by_a_device_that_saw_the_newer_version() {
+    let (r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "old-password")).unwrap();
+    let a = s.resolve_item(&v, &id).unwrap();
+    s.update_item(&v, &id, &a, item("db", "rotated-password")).unwrap();
+    assert_eq!(password(&s.resolve_item(&v, &id).unwrap()), "rotated-password");
+
+    r.store.lock().unwrap().serve_version.insert((v.id.clone(), id.clone()), 1);
+    let e = err(s.resolve_item(&v, &id));
+    assert!(e.contains("rollback"), "{e}");
+    assert!(err(s.items(&v)).contains("rollback"));
+}
+
+/// 殘餘風險（寫在 ADR 裡）：沒有 Seen-state 的新裝置無法發現回滾。這個測試把行為固定下來，
+/// 避免日後誤以為已經解決。
+#[test]
+fn a_brand_new_device_cannot_detect_a_rollback_known_limitation() {
+    let (r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "old-password")).unwrap();
+    let a = s.resolve_item(&v, &id).unwrap();
+    s.update_item(&v, &id, &a, item("db", "rotated-password")).unwrap();
+    r.store.lock().unwrap().serve_version.insert((v.id.clone(), id.clone()), 1);
+
+    let fresh = r.session(SeenState::in_memory());
+    let v2 = fresh.resolve_vault(&v.id).unwrap();
+    assert_eq!(password(&fresh.resolve_item(&v2, &id).unwrap()), "old-password");
+}
+
+/// F2：伺服器把見過的 Item 從清單中拿掉。
+#[test]
+fn a_hidden_item_is_detected() {
+    let (r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "x")).unwrap();
+    s.create_item(&v, &item("keep", "y")).unwrap();
+    r.store.lock().unwrap().hidden_items.insert((v.id.clone(), id.clone()));
+    let e = err(s.items(&v));
+    assert!(e.contains("hidden") && e.contains(&id), "{e}");
+}
+
+/// 另一台裝置合法刪除（帶簽章的刪除標記）時，這台裝置不應該誤報。
+#[test]
+fn a_legitimate_deletion_from_another_device_is_not_reported() {
+    let (r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "x")).unwrap();
+    s.create_item(&v, &item("keep", "y")).unwrap();
+    s.items(&v).unwrap(); // 這台裝置見過 db
+
+    let other = r.session(SeenState::in_memory());
+    let ov = other.resolve_vault(&v.id).unwrap();
+    let info = other.resolve_item(&ov, &id).unwrap();
+    other.delete_item(&ov, &info).unwrap();
+
+    let titles: Vec<String> = s.items(&v).unwrap().into_iter().map(|i| i.item.title).collect();
+    assert_eq!(titles, vec!["keep".to_string()]);
+}
+
+/// F2：伺服器自己造一個刪除標記（它沒有簽章金鑰）。
+#[test]
+fn a_forged_tombstone_is_rejected() {
+    let (r, s, v) = setup();
+    let id = s.create_item(&v, &item("db", "x")).unwrap();
+    s.items(&v).unwrap();
+    {
+        let mut st = r.store.lock().unwrap();
+        let key = (v.id.clone(), id.clone());
+        let recs = st.items.get_mut(&key).unwrap();
+        recs.push(json!({"version": 2, "envelope": "", "deleted": true, "prev_hash": BASE64.encode(&[0u8; 32]), "signature": BASE64.encode(&[7u8; 64]), "signer": ENTITY}));
+    }
+    let e = err(s.items(&v));
+    assert!(e.contains("invalid signature"), "{e}");
+}
+
+/// 簽章涵蓋 deleted 旗標、內容與位置：改任何一個都會失敗。
+#[test]
+fn altering_a_signed_record_is_detected() {
+    let (r, s, v) = setup();
+    let a = s.create_item(&v, &item("a", "secret-a")).unwrap();
+    let b = s.create_item(&v, &item("b", "secret-b")).unwrap();
+
+    // 把 a 的紀錄當成 b 回傳
+    let rec_a = r.store.lock().unwrap().items[&(v.id.clone(), a.clone())][0].clone();
+    r.store.lock().unwrap().items.get_mut(&(v.id.clone(), b.clone())).unwrap()[0] = rec_a.clone();
+    assert!(err(s.resolve_item(&v, &b)).contains("invalid signature"));
+
+    // 還原後把 deleted 旗標翻成 true（想把 a 藏起來）
+    let mut flipped = rec_a.clone();
+    flipped["deleted"] = true.into();
+    r.store.lock().unwrap().items.get_mut(&(v.id.clone(), a.clone())).unwrap()[0] = flipped;
+    assert!(err(s.items(&v)).contains("invalid signature"));
+}
+
+/// F1：伺服器在清單中加入一個它自己造的 Vault，或讓見過的 Vault 消失。
+#[test]
+fn forged_and_vanishing_vaults_are_detected() {
+    let (r, s, v) = setup();
+    // 偽造：用別人的金鑰造一個 Vault，放進伺服器
+    let mallory = AccountKeys::generate().unwrap();
+    let fid = osv::vault::new_id().unwrap();
+    let forged = osv::vault::create(&mallory, ENTITY, &fid, "Personal").unwrap();
+    let wk = BASE64.encode(&forged.members[0].wrapped_vault_key);
+    r.store.lock().unwrap().vaults.insert(
+        fid.clone(),
+        json!({"version": 1, "encrypted_metadata": BASE64.encode(&forged.encrypted_metadata), "signer": ENTITY, "signature": BASE64.encode(&forged.signature),
+               "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk}]}),
+    );
+    let e = err(s.vaults());
+    assert!(e.contains("invalid signature") && e.contains(&fid), "{e}");
+    r.store.lock().unwrap().vaults.remove(&fid);
+
+    // 消失
+    r.store.lock().unwrap().hidden_vaults.insert(v.id.clone());
+    assert!(err(s.vaults()).contains("missing from the server"));
+}
+
+/// 伺服器回報的 Account 若被換掉（例如有 token 的人覆寫），客戶端必須拒絕。
+#[test]
+fn a_replaced_account_is_rejected_at_session_start() {
+    let r = rig();
+    let mallory = account::register("another long password", KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 }).unwrap();
+    let mut forged = serde_json::to_value(&mallory.envelope).unwrap();
+    forged["version"] = 2.into();
+    forged["entity_id"] = ENTITY.into();
+    r.store.lock().unwrap().account = forged;
+    let e = err(Session::with(Api::new(&r.addr, "osv", "t".into()), r.keys(), SeenState::in_memory()));
+    assert!(e.contains("invalid signature"), "{e}");
+}
+
+/// Account 回滾：見過版本 2 的裝置，被餵版本 1 的舊（但簽章有效的）資料。
+#[test]
+fn an_older_account_is_rejected_after_a_newer_one_was_seen() {
+    let r = rig();
+    let mut state = SeenState::in_memory();
+    state.observe_account(2, &[9u8; 32]).unwrap();
+    let e = err(Session::with(Api::new(&r.addr, "osv", "t".into()), r.keys(), state));
+    assert!(e.contains("rollback"), "{e}");
+}

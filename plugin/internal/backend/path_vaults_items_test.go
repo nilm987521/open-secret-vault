@@ -18,6 +18,7 @@ const (
 
 func req(t *testing.T, b logical.Backend, s logical.Storage, op logical.Operation, ent, path string, data map[string]interface{}) (*logical.Response, error) {
 	t.Helper()
+	autosign(t, b, s, op, ent, path, data)
 	return b.HandleRequest(context.Background(), &logical.Request{Operation: op, Path: path, Storage: s, EntityID: ent, Data: data})
 }
 
