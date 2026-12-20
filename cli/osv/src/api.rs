@@ -56,6 +56,9 @@ impl Api {
     pub fn new(address: &str, mount: &str, token: String) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            // OpenBao 的 API 不需要轉址（HA 的 standby 由伺服器內部轉發）。跟隨轉址會把 X-Vault-Token
+            // 帶給任意主機，並讓 https 被導到 http，所以一律不跟隨，3xx 視為錯誤。
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .into();

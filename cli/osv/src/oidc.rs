@@ -69,7 +69,7 @@ pub struct Oidc {
 
 impl Oidc {
     pub fn new(address: &str, oidc_mount: &str) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(30))).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_global(Some(Duration::from_secs(30))).build().into();
         Self { address: address.to_string(), mount: oidc_mount.to_string(), agent }
     }
 
