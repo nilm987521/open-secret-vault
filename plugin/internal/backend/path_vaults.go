@@ -134,6 +134,13 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		if err != nil {
 			return badRequest(err.Error())
 		}
+		owned, err := req.Storage.List(ctx, "memberships/"+ent+"/")
+		if err != nil {
+			return nil, err
+		}
+		if len(owned) >= maxVaultsPerEntity {
+			return nil, tooMany("vaults per account", int64(maxVaultsPerEntity))
+		}
 		v = &vault{
 			Version:     1,
 			Metadata:    meta,

@@ -155,10 +155,24 @@ func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vi
 		return nil, conflict("version conflict: current version is %d", head.Version)
 	}
 
+	if exists && head.Version >= maxVersionsPerItem {
+		return nil, tooMany("versions per item", int64(maxVersionsPerItem))
+	}
+	var usage vaultUsage
+	if _, err := getJSON(ctx, req.Storage, usageKey(vid), &usage); err != nil {
+		return nil, err
+	}
+	if !exists && usage.Items >= maxItemsPerVault {
+		return nil, tooMany("items per vault", int64(maxItemsPerVault))
+	}
+
 	var env []byte
 	if !deleted {
 		if env, err = decodeB64(d, "envelope", maxEnvelopeLen); err != nil {
 			return nil, logical.CodedError(400, err.Error())
+		}
+		if usage.Bytes+int64(len(env)) > maxBytesPerVault {
+			return nil, tooMany("bytes of item data per vault", maxBytesPerVault)
 		}
 	}
 	prev, err := decodeB64(d, "prev_hash", hashLen)
@@ -184,6 +198,13 @@ func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vi
 	}
 	// 先寫版本再更新 head：中途失敗時 head 仍指向舊版本，重試不會留下不一致。
 	if err := putJSON(ctx, req.Storage, itemVersionKey(vid, iid, iv.Version), iv); err != nil {
+		return nil, err
+	}
+	if !exists {
+		usage.Items++
+	}
+	usage.Bytes += int64(len(env))
+	if err := putJSON(ctx, req.Storage, usageKey(vid), &usage); err != nil {
 		return nil, err
 	}
 	if err := putJSON(ctx, req.Storage, itemHeadKey(vid, iid), &itemHead{Version: iv.Version, Deleted: deleted, Size: len(env), UpdatedTime: now, RecordHash: sha(msg)}); err != nil {

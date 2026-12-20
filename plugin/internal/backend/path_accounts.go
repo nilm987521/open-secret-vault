@@ -16,9 +16,9 @@ const (
 	accountStoragePrefix = "accounts/"
 	publicKeyLen         = 32
 	maxBlobLen           = 8 * 1024
-	maxKDFMemoryKiB      = 1 << 20 // 1 GiB，避免惡意參數讓客戶端耗盡記憶體
-	maxKDFIterations     = 100
-	maxKDFParallelism    = 64
+	maxKDFMemoryKiB      = 256 * 1024 // 256 MiB，避免惡意參數讓客戶端耗盡記憶體；與 CLI 的上限一致
+	maxKDFIterations     = 10
+	maxKDFParallelism    = 16
 	kdfSaltLen           = 16
 )
 
