@@ -22,7 +22,7 @@
 | F2 | High | partial | 沒有回滾、刪除、隱藏偵測：密文綁定的是伺服器回報的版本號，`deleted` 旗標沒有認證 | `session.rs`、`api.rs` | 否 |
 | F3 | High | fixed | 只靠被盜的 token 就能覆寫 Account（不需證明持有私鑰）或硬刪 Vault 與全部歷史 | `plugin/internal/backend/path_accounts.go`、`path_vaults.go` | 否 |
 | F4 | Medium | fixed | HTTP 客戶端預設跟隨轉址並把 `X-Vault-Token` 帶給任意主機；https 可被轉到 http | `cli/osv/src/api.rs`、`oidc.rs` | 是 |
-| F5 | Medium | open | agent 閒置計時用單調時鐘，系統休眠時不走 | `cli/osv/src/agent/server.rs` | 否 |
+| F5 | Medium | fixed | agent 閒置計時用單調時鐘，系統休眠時不走 | `cli/osv/src/agent/server.rs` | 否 |
 | F6 | Medium | fixed | 註冊與復原的上傳失敗（含逾時）就刪除 Emergency Kit，可能永久鎖死 | `cli/osv/src/main.rs`（register、recover） | 是 |
 | F7 | Medium | fixed | `accounts/me` 的讀改寫沒有鎖，並行更新會 lost update | `path_accounts.go` | 是 |
 | F8 | Medium | fixed | Kit 把 Recovery Code 與 Secret Key 放同一張紙；Recovery Code 單獨就能解開私鑰；Kit 還建議寫下 Master Password | `cli/osv/src/kit.rs`、`cli/crypto/src/codes.rs` | 否 |
@@ -57,8 +57,9 @@
 修法：兩個 agent 都設 `.max_redirects(0)`，並把 3xx 視為錯誤。
 修復後驗證：`cli/osv/tests/security.rs` 的三個測試（GET、PUT、OIDC 的 PUT）在修復前都失敗，轉出去的請求是 `GET /steal` 並帶著 `x-vault-token`，確認 PUT 遇到 302 確實會被改成 GET 轉出；修復後全部通過。真實的 OpenBao 與 Dex 端對端測試不受影響。
 
-**F5 休眠計時。** `Instant` 在系統休眠時不計時，筆電睡 8 小時後金鑰仍有效。token 到期用牆鐘，行為不一致。
-修法：用 `CLOCK_BOOTTIME`，或同時比對牆鐘取較大的 elapsed。
+**F5 休眠計時。（已修復）** `Instant` 在系統休眠時不計時，筆電睡 8 小時後金鑰仍有效。token 到期用牆鐘，行為不一致。
+實作：`agent/clock.rs` 的 `Stamp` 以 `CLOCK_BOOTTIME` 計時，agent 的閒置判斷與剩餘秒數都改用它；單元測試驗證 8 小時休眠會超過 30 分鐘的閒置上限。
+原始建議：用 `CLOCK_BOOTTIME`，或同時比對牆鐘取較大的 elapsed。
 
 **F6 Kit 被刪除。（已修復）** `put_account` 的任何錯誤都會 `remove_file(kit_path)`，包括逾時與連線重設。復原時若伺服器其實已寫入，新的 Secret Key 與 Recovery Code 只存在剛被刪掉的 Kit 內，舊的已失效。
 實作：新增 `Api::put_account_settled`。4xx 視為確定沒寫入才刪檔；逾時、斷線、5xx 則重新讀取 Account，若伺服器上已是我們的版本就當成功，連讀取也失敗才保留檔案並說明如何判斷。`cli/osv/tests/settle.rs` 涵蓋四種情況，變異測試確認拿掉判斷會失敗。

@@ -2,6 +2,7 @@
 //! 以 Unix socket（目錄 0700、socket 0600）溝通，並驗證對端 uid。閒置逾時後自動清除並結束。
 
 pub mod client;
+pub mod clock;
 pub mod proto;
 pub mod server;
 

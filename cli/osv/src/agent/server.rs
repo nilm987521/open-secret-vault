@@ -1,3 +1,4 @@
+use super::clock::Stamp;
 use super::proto::*;
 use anyhow::{Result, bail};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}, io::AsRawFd},
     path::PathBuf,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -17,7 +18,7 @@ pub struct AgentConfig {
 
 struct State {
     secrets: HashMap<String, Zeroizing<Vec<u8>>>,
-    last_activity: Instant,
+    last_activity: Stamp,
     /// Stop 已經移除了 socket；結束時不可再移除，否則可能刪到新 agent 的 socket。
     stopped: bool,
 }
@@ -65,7 +66,7 @@ fn bind(path: &std::path::Path) -> Result<UnixListener> {
 pub fn run(cfg: AgentConfig) -> Result<()> {
     let listener = bind(&cfg.socket)?;
     listener.set_nonblocking(true)?;
-    let state = Arc::new(Mutex::new(State { secrets: HashMap::new(), last_activity: Instant::now(), stopped: false }));
+    let state = Arc::new(Mutex::new(State { secrets: HashMap::new(), last_activity: Stamp::now(), stopped: false }));
     let stop = Arc::new(AtomicBool::new(false));
     let my_uid = unsafe { libc::geteuid() };
 
@@ -138,18 +139,18 @@ fn dispatch(req: Request, state: &Mutex<State>, stop: &AtomicBool, idle: Duratio
                 return err("too many entries");
             }
             s.secrets.insert(name, Zeroizing::new(v));
-            s.last_activity = Instant::now();
+            s.last_activity = Stamp::now();
             Response::Ok
         }
         Request::Get { name } => {
-            s.last_activity = Instant::now();
+            s.last_activity = Stamp::now();
             match s.secrets.get(&name) {
                 Some(v) => Response::Value { value: encode_value(v) },
                 None => Response::NotFound,
             }
         }
         Request::Remove { name } => {
-            s.last_activity = Instant::now();
+            s.last_activity = Stamp::now();
             s.secrets.remove(&name);
             Response::Ok
         }
