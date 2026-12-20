@@ -1,4 +1,4 @@
-module github.com/osv/open-secret-vault/plugin
+module github.com/nilm987521/open-secret-vault/plugin
 
 go 1.27.0
 
