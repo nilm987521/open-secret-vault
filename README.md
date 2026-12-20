@@ -110,4 +110,8 @@ dev/e2e-oidc.sh   # 以 Dex 代替 Google 測試 OIDC 登入
 
 ## 授權
 
-尚未選定授權條款。在加上 LICENSE 檔之前，預設為保留所有權利。
+[GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）。
+
+簡單說：你可以自由使用、修改與散布；但只要散布修改後的版本，**或把它架成讓別人透過網路使用的服務**，就必須用同樣的條款公開對應的完整原始碼。以本專案為基礎的衍生專案因此也必須開源。
+
+第三方依賴的授權（MIT、Apache-2.0、BSD、ISC、MPL-2.0 等）都與 AGPL-3.0 相容，各自保留原本的授權。
