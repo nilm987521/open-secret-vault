@@ -2,7 +2,7 @@
 
 use crate::{
     agent::client::Client,
-    api::{self, Api, is_conflict},
+    api::{Api, is_conflict},
     item::{self, Item, Merge},
     vault::{self, VaultMeta},
 };
@@ -37,7 +37,8 @@ impl Session {
         let key = if client.is_running() { client.get(AGENT_KEY)? } else { None };
         let key = key.context("locked: run `osv unlock` first")?;
         let private = PrivateKey::from_bytes(&key).context("agent holds an invalid key; run `osv lock` then `osv unlock`")?;
-        Ok(Self { api: Api::new(address, mount, api::token_from_env()?), private })
+        let token = crate::token::current(socket)?.map(|(t, _)| t).context("not logged in to OpenBao: run `osv login` (or set OSV_TOKEN)")?;
+        Ok(Self { api: Api::new(address, mount, token.to_string()), private })
     }
 
     #[doc(hidden)]

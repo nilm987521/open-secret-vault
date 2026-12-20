@@ -15,3 +15,13 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # 本機 OIDC 身分提供者，代替 Google 做登入流程的測試。以 `--profile oidc` 啟動。
+  dex:
+    profiles: [oidc]
+    image: ${DEX_IMAGE:-ghcr.io/dexidp/dex:latest}
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    ports:
+      - "127.0.0.1:${OSV_DEX_PORT:-5556}:5556"
+    volumes:
+      - ./dex.yaml:/etc/dex/config.yaml:ro

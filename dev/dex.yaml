@@ -1,0 +1,22 @@
+# 本機測試用的 OIDC 身分提供者（代替 Google）。僅供開發，帳號密碼是公開的測試值。
+issuer: http://dex:5556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+staticClients:
+  - id: osv
+    secret: osv-dev-secret
+    name: osv
+    redirectURIs:
+      - http://localhost:8250/oidc/callback
+      - http://localhost:18250/oidc/callback
+enablePasswordDB: true
+staticPasswords:
+  - email: admin@example.com
+    # 密碼為 "password"（Dex 官方範例的 bcrypt 雜湊）
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: admin
+    userID: "08a8684b-db88-4b73-90a9-3cd1661f5466"

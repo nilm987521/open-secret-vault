@@ -14,6 +14,9 @@ struct FileConfig {
     address: Option<String>,
     mount: Option<String>,
     agent_idle_secs: Option<u64>,
+    oidc_mount: Option<String>,
+    oidc_role: Option<String>,
+    oidc_redirect_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +24,15 @@ pub struct Config {
     pub address: String,
     pub mount: String,
     pub agent_idle: Duration,
+    /// OpenBao 上 OIDC auth method 的掛載路徑，預設 `oidc`。
+    pub oidc_mount: String,
+    /// OIDC role；省略時使用 OpenBao 端設定的 default_role。
+    pub oidc_role: Option<String>,
+    /// 必須與 OIDC role 的 allowed_redirect_uris 一致；預設與 `bao login` 相同。
+    pub oidc_redirect_uri: String,
 }
+
+pub const DEFAULT_OIDC_REDIRECT: &str = "http://localhost:8250/oidc/callback";
 
 impl Config {
     /// `address`、`mount` 為旗標或環境變數的值（若有）。設定檔不存在視為空。
@@ -37,10 +48,14 @@ impl Config {
         if idle == 0 {
             bail!("agent_idle_secs must be greater than 0");
         }
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let cfg = Config {
             address: address.trim_end_matches('/').to_string(),
             mount: mount.trim_matches('/').to_string(),
             agent_idle: Duration::from_secs(idle),
+            oidc_mount: env("OSV_OIDC_MOUNT").or(f.oidc_mount).unwrap_or_else(|| "oidc".into()).trim_matches('/').to_string(),
+            oidc_role: env("OSV_OIDC_ROLE").or(f.oidc_role),
+            oidc_redirect_uri: env("OSV_OIDC_REDIRECT_URI").or(f.oidc_redirect_uri).unwrap_or_else(|| DEFAULT_OIDC_REDIRECT.into()),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -49,6 +64,9 @@ impl Config {
     fn validate(&self) -> Result<()> {
         if self.mount.is_empty() || self.mount.contains("//") || self.mount.contains("..") {
             bail!("invalid mount path: {:?}", self.mount);
+        }
+        if self.oidc_mount.is_empty() || self.oidc_mount.contains("..") || self.oidc_mount.contains("//") {
+            bail!("invalid oidc_mount: {:?}", self.oidc_mount);
         }
         let rest = if let Some(r) = self.address.strip_prefix("https://") {
             r

@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
-use osv::{session, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{self, Api}, config::{self, Config}, keystore::{self, Location}, kit};
+use osv::{token, session, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::Api, config::{self, Config}, keystore::{self, Location}, kit};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 use std::{path::PathBuf, time::Duration};
@@ -49,6 +49,10 @@ enum Cmd {
         #[arg(long)]
         ask_secret_key: bool,
     },
+    /// 以 OIDC（例如 Google）登入 OpenBao；印出網址，可在任何瀏覽器完成
+    Login,
+    /// 登出 OpenBao（只移除 token，不鎖定金鑰）
+    Logout,
     /// 顯示設定、Secret Key 與 agent 狀態
     Status,
     /// 清除記憶體中的金鑰並停止 agent
@@ -195,6 +199,11 @@ enum AgentCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Rust 預設忽略 SIGPIPE，`osv status | head` 這類管線會讓 println! panic。一般指令恢復預設行為；
+    // agent 不能這樣做，否則客戶端中途斷線就會讓它被訊號殺死。
+    if !matches!(cli.cmd, Cmd::Agent { .. }) {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let cfg = Config::load(&config::config_file(), cli.address, cli.mount)?;
     let socket = agent::default_socket_path();
 
@@ -206,7 +215,16 @@ fn main() -> Result<()> {
                 idle: idle_secs.map(Duration::from_secs).unwrap_or(cfg.agent_idle),
             })
         }
-        Cmd::Register { kit_path, password_stdin } => register(&cfg, &kit_path, password_stdin),
+        Cmd::Login => {
+            token::login(&cfg, &socket)?;
+            println!("logged in; the token is kept in the agent's memory only and is dropped when the agent exits or on `osv lock`");
+            Ok(())
+        }
+        Cmd::Logout => {
+            println!("{}", if token::logout(&socket)? { "logged out" } else { "no token in the agent" });
+            Ok(())
+        }
+        Cmd::Register { kit_path, password_stdin } => register(&cfg, &socket, &kit_path, password_stdin),
         Cmd::Recover { kit_path, stdin } => recover(&cfg, &socket, &kit_path, stdin),
         Cmd::Unlock { password_stdin, ask_secret_key } => unlock(&cfg, &socket, password_stdin, ask_secret_key),
         Cmd::Read { reference, no_newline } => {
@@ -243,6 +261,13 @@ fn main() -> Result<()> {
                 Ok(Some((_, loc))) => println!("secret key: stored ({loc:?})"),
                 Ok(None) => println!("secret key: not stored"),
                 Err(e) => println!("secret key: error: {e}"),
+            }
+            match token::current(&socket) {
+                Ok(Some((_, token::Source::Env))) => println!("openbao token: from the environment"),
+                Ok(Some((_, token::Source::Agent { expires_in: Some(s) }))) => println!("openbao token: in the agent, expires in {}m", s / 60),
+                Ok(Some((_, token::Source::Agent { expires_in: None }))) => println!("openbao token: in the agent"),
+                Ok(None) => println!("openbao token: none (run `osv login`)"),
+                Err(e) => println!("openbao token: error: {e}"),
             }
             match Client::new(socket).status() {
                 Ok((n, left)) => println!("agent: running, {n} key(s), locks in {left}s of inactivity"),
@@ -282,8 +307,8 @@ fn warn_if_file(loc: Location) {
     }
 }
 
-fn register(cfg: &Config, kit_path: &std::path::Path, password_stdin: bool) -> Result<()> {
-    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+fn register(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, password_stdin: bool) -> Result<()> {
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     if api.get_account()?.is_some() {
         bail!("this identity already has an Account on {}; use `osv unlock`", cfg.address);
     }
@@ -317,7 +342,7 @@ fn register(cfg: &Config, kit_path: &std::path::Path, password_stdin: bool) -> R
 }
 
 fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secret_key: bool) -> Result<()> {
-    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     let Some(stored) = api.get_account()? else {
         bail!("no Account on {}; run `osv register` first", cfg.address);
     };
@@ -507,7 +532,7 @@ fn run_cmd(cfg: &Config, socket: &std::path::Path, env_files: &[PathBuf], comman
 }
 
 fn recover(cfg: &Config, socket: &std::path::Path, kit_path: &std::path::Path, from_stdin: bool) -> Result<()> {
-    let api = Api::new(&cfg.address, &cfg.mount, api::token_from_env()?);
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
     let Some(stored) = api.get_account()? else {
         bail!("no Account on {}; run `osv register` first", cfg.address);
     };
