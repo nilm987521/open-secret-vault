@@ -15,6 +15,9 @@ pub enum ApiError {
     /// 版本衝突：有人先寫入了。
     #[error("version conflict: {0}")]
     Conflict(String),
+    /// 伺服器明確拒絕了請求（4xx）：可以確定沒有寫入。
+    #[error("rejected by OpenBao: {0}")]
+    Rejected(String),
     #[error("permission denied (log in first, and make sure your OpenBao policy allows this path)")]
     Forbidden,
 }
@@ -104,6 +107,7 @@ impl Api {
             200..=299 | 404 => Ok((status, v.get("data").cloned().unwrap_or(Value::Null))),
             403 => Err(ApiError::Forbidden.into()),
             409 => Err(ApiError::Conflict(Self::message(&v, status)).into()),
+            400..=499 => Err(ApiError::Rejected(Self::message(&v, status)).into()),
             s => bail!("OpenBao error: {}", Self::message(&v, s)),
         }
     }
@@ -229,4 +233,35 @@ pub fn token_from_env() -> Result<String> {
         }
     }
     bail!("no OpenBao token: set OSV_TOKEN (obtain one by logging in to OpenBao, e.g. `bao login -method=oidc`)")
+}
+
+/// 寫入 Account 之後的結果。逾時、連線中斷與 5xx 都無法告訴我們伺服器到底有沒有接受，
+/// 所以不能直接當成失敗：新的 Secret Key 與 Recovery Code 若已生效，而保管用的檔案被刪掉，帳號就永遠鎖死了。
+#[derive(Debug)]
+pub enum Settled {
+    /// 伺服器已經接受（包含「回了錯誤，但重新讀取發現已寫入」）。
+    Accepted,
+    /// 確定沒有寫入，保管用的檔案可以刪除。
+    NotApplied(anyhow::Error),
+    /// 無法確定：檔案必須保留。
+    Unknown(anyhow::Error),
+}
+
+impl Api {
+    /// 呼叫 `put_account` 並在出錯時查證伺服器的實際狀態。`expected_version` 為 `None` 表示註冊。
+    pub fn put_account_settled(&self, e: &AccountEnvelope, expected_version: Option<u64>) -> Settled {
+        let err = match self.put_account(e, expected_version) {
+            Ok(()) => return Settled::Accepted,
+            Err(err) => err,
+        };
+        if matches!(err.downcast_ref::<ApiError>(), Some(ApiError::Conflict(_) | ApiError::Forbidden | ApiError::Rejected(_))) {
+            return Settled::NotApplied(err);
+        }
+        let new_version = expected_version.map_or(1, |v| v + 1);
+        match self.get_account() {
+            Ok(Some(s)) if s.version == new_version && s.envelope == *e => Settled::Accepted,
+            Ok(_) => Settled::NotApplied(err),
+            Err(_) => Settled::Unknown(err),
+        }
+    }
 }

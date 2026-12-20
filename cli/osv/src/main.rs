@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
-use osv::{token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::Api, config::{self, Config}, keystore::{self, Location}, kit};
+use osv::{token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 use std::{path::PathBuf, time::Duration};
@@ -385,6 +385,18 @@ impl Sheets<'_> {
     }
 }
 
+/// 無法確定伺服器有沒有接受時，保留檔案並說清楚怎麼判斷。
+fn unknown_outcome(e: anyhow::Error, sheets: &Sheets, what: &str) -> anyhow::Error {
+    e.context(format!(
+        "{what}: the connection failed and OSV cannot tell whether the server accepted the change. \
+         The new credentials may already be live, so the sheets were KEPT: {} and {}. \
+         When the server is reachable again, try `osv unlock` with the credentials in those sheets; \
+         if that fails, your previous credentials still work and you can delete the sheets.",
+        sheets.kit.display(),
+        sheets.recovery.display()
+    ))
+}
+
 fn seen_state(cfg: &Config) -> Result<SeenState> {
     SeenState::load(seen::path_for(&config::data_dir(), &cfg.profile()))
 }
@@ -421,9 +433,13 @@ fn register(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, password_st
     sheets.write(cfg, secs, &reg)?;
 
     // 先寫 Emergency Kit 再上傳：上傳成功後才失去重來的機會，所以保管用的檔案必須先存在。
-    if let Err(e) = api.put_account(&reg.envelope, None) {
-        sheets.remove();
-        return Err(e.context("registration failed; no Account was created"));
+    match api.put_account_settled(&reg.envelope, None) {
+        Settled::Accepted => {}
+        Settled::NotApplied(e) => {
+            sheets.remove();
+            return Err(e.context("registration failed; no Account was created"));
+        }
+        Settled::Unknown(e) => return Err(unknown_outcome(e, sheets, "registration")),
     }
     let loc = keystore::default_store().set(&cfg.profile(), &reg.secret_key).context("Account created, but the Secret Key could not be stored locally; it is in the Emergency Kit")?;
     remember_account(cfg, 1, &reg.envelope)?;
@@ -657,9 +673,13 @@ fn recover(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, from_stdin: 
     sheets.write(cfg, secs, &reg)?;
 
     // 與註冊相同：新的 Secret Key 與 Recovery Code 必須在伺服器接受變更之前就已寫入 Emergency Kit。
-    if let Err(e) = api.put_account(&reg.envelope, Some(stored.version)) {
-        sheets.remove();
-        return Err(e.context("recovery failed; nothing was changed"));
+    match api.put_account_settled(&reg.envelope, Some(stored.version)) {
+        Settled::Accepted => {}
+        Settled::NotApplied(e) => {
+            sheets.remove();
+            return Err(e.context("recovery failed; nothing was changed"));
+        }
+        Settled::Unknown(e) => return Err(unknown_outcome(e, sheets, "recovery")),
     }
     let loc = keystore::default_store()
         .set(&cfg.profile(), &reg.secret_key)
