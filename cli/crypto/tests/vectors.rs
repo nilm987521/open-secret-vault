@@ -60,13 +60,24 @@ fn signing_vectors() {
                 })
             }
             "vault" => {
-                let wrapped: Vec<(String, String, Vec<u8>)> = c["members"].as_array().unwrap().iter()
-                    .map(|m| (m["entity"].as_str().unwrap().into(), m["role"].as_str().unwrap().into(), hex::decode(m["wrapped_vault_key_hex"].as_str().unwrap()).unwrap()))
+                let hx = |m: &serde_json::Value, k: &str| hex::decode(m[k].as_str().unwrap()).unwrap();
+                let st = |m: &serde_json::Value, k: &str| m[k].as_str().unwrap().to_string();
+                let raw: Vec<_> = c["members"].as_array().unwrap().iter()
+                    .map(|m| (st(m, "entity"), st(m, "role"), hx(m, "wrapped_vault_key_hex"), hx(m, "public_key_hex"), hx(m, "signing_public_key_hex")))
                     .collect();
-                let ms: Vec<Member> = wrapped.iter().map(|(e, r, w)| Member { entity: e, role: r, wrapped_vault_key: w }).collect();
+                let ms: Vec<Member> = raw.iter().map(|(e, r, w, p, k)| Member { entity: e, role: r, wrapped_vault_key: w, public_key: p, signing_public_key: k }).collect();
                 let md = sign::members_digest(&ms);
                 assert_eq!(hex::encode(md), s("members_digest_hex"), "{name}");
-                sign::vault_message(&s("vault_id"), u("version"), &h(&c, "encrypted_metadata_hex"), &md, &h(&c, "key_history_hex"), &s("signer"))
+                let fraw: Vec<_> = c["former_members"].as_array().unwrap().iter()
+                    .map(|m| (st(m, "entity"), st(m, "role"), hx(m, "signing_public_key_hex"), m["removed_at"].as_u64().unwrap()))
+                    .collect();
+                let fs: Vec<sign::FormerMember> = fraw.iter().map(|(e, r, k, at)| sign::FormerMember { entity: e, role: r, signing_public_key: k, removed_at: *at }).collect();
+                let fd = sign::former_members_digest(&fs);
+                assert_eq!(hex::encode(fd), s("former_members_digest_hex"), "{name}");
+                sign::vault_message(&sign::VaultRecord {
+                    vault_id: &s("vault_id"), version: u("version"), encrypted_metadata: &h(&c, "encrypted_metadata_hex"), members_digest: &md,
+                    former_members_digest: &fd, key_history: &h(&c, "key_history_hex"), rotation_pending: c["rotation_pending"].as_bool().unwrap(), signer: &s("signer"),
+                })
             }
             "account_rotation" => {
                 let msg = sign::account_rotation_message(&h(&c, "old_signing_public_key_hex"), &h(&c, "account_message_hex"));
@@ -77,7 +88,10 @@ fn signing_vectors() {
             "vault_delete" => sign::vault_delete_message(&s("vault_id"), u("expected_version"), &s("signer")),
             "item" => {
                 let prev: [u8; 32] = h(&c, "prev_hash_hex").try_into().unwrap();
-                sign::item_message(&s("vault_id"), &s("item_id"), u("version"), &prev, &h(&c, "envelope_hex"), c["deleted"].as_bool().unwrap(), &s("signer"))
+                sign::item_message(&sign::ItemRecord {
+                    vault_id: &s("vault_id"), item_id: &s("item_id"), version: u("version"), vault_version: u("vault_version"), prev_hash: &prev,
+                    envelope: &h(&c, "envelope_hex"), deleted: c["deleted"].as_bool().unwrap(), signer: &s("signer"),
+                })
             }
             k => panic!("unknown kind {k}"),
         };

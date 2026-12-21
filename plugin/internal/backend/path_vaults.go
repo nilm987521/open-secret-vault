@@ -16,19 +16,32 @@ const maxVaultMetaLen = 64 * 1024
 // Members 為 entity ID → 該成員公鑰包裝的 Vault Key；第一版只有建立者一位 owner，
 // 但結構已為共享預留。
 type vault struct {
-	Version     int                    `json:"version"`
-	Metadata    []byte                 `json:"encrypted_metadata"`
-	Members     map[string]vaultMember `json:"members"`
-	KeyHistory  []byte                 `json:"key_history,omitempty"` // 舊 Vault Key，以目前的 Vault Key 加密
-	Signer      string                 `json:"signer"`
-	Signature   []byte                 `json:"signature"`
-	CreatedTime time.Time              `json:"created_time"`
-	UpdatedTime time.Time              `json:"updated_time"`
+	Version  int                    `json:"version"`
+	Metadata []byte                 `json:"encrypted_metadata"`
+	Members  map[string]vaultMember `json:"members"`
+	// FormerMembers 只增不減：被移除者寫在移除之前的版本仍要驗證得過。
+	FormerMembers   []formerMember `json:"former_members,omitempty"`
+	KeyHistory      []byte         `json:"key_history,omitempty"` // 舊 Vault Key，以目前的 Vault Key 加密
+	RotationPending bool           `json:"rotation_pending,omitempty"`
+	Signer          string         `json:"signer"`
+	Signature       []byte         `json:"signature"`
+	CreatedTime     time.Time      `json:"created_time"`
+	UpdatedTime     time.Time      `json:"updated_time"`
 }
 
 type vaultMember struct {
 	Role            string `json:"role"` // 目前只有 "owner"
 	WrappedVaultKey []byte `json:"wrapped_vault_key"`
+	// 成員的兩把公鑰寫進 owner 簽章的名單，其他成員因此不必信任伺服器提供的公鑰。
+	PublicKey        []byte `json:"public_key"`
+	SigningPublicKey []byte `json:"signing_public_key"`
+}
+
+type formerMember struct {
+	Entity           string `json:"entity"`
+	Role             string `json:"role"`
+	SigningPublicKey []byte `json:"signing_public_key"`
+	RemovedAt        int    `json:"removed_at"` // 移除當下產生的 Vault 版本
 }
 
 func vaultKey(id string) string            { return "vaults/" + id + "/meta" }
@@ -111,10 +124,11 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	vid := d.Get("vault_id").(string)
 	defer b.locks.lock(vid)()
 
-	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
+	acct, err := b.registeredAccount(ctx, req.Storage, ent)
 	if err != nil {
 		return nil, err
 	}
+	pub := acct.SigningPublicKey
 	meta, err := decodeB64(d, "encrypted_metadata", maxVaultMetaLen)
 	if err != nil {
 		return badRequest(err.Error())
@@ -142,14 +156,16 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 			return nil, tooMany("vaults per account", int64(maxVaultsPerEntity))
 		}
 		v = &vault{
-			Version:     1,
-			Metadata:    meta,
-			Members:     map[string]vaultMember{ent: {Role: "owner", WrappedVaultKey: wk}},
+			Version:  1,
+			Metadata: meta,
+			Members: map[string]vaultMember{ent: {
+				Role: "owner", WrappedVaultKey: wk, PublicKey: acct.PublicKey, SigningPublicKey: acct.SigningPublicKey,
+			}},
 			Signer:      ent,
 			CreatedTime: now,
 			UpdatedTime: now,
 		}
-		if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, v.KeyHistory, ent)); err != nil {
+		if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v, ent)); err != nil {
 			return nil, err
 		}
 		if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
@@ -183,6 +199,8 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 			return badRequest(err.Error())
 		}
 		m.WrappedVaultKey = wk
+		// 輪替時帳號公鑰也換了：名單裡自己的那一筆跟著更新成已註冊的公鑰。
+		m.PublicKey, m.SigningPublicKey = acct.PublicKey, acct.SigningPublicKey
 		v.Members[ent] = m
 	}
 	if _, has := d.GetOk("key_history"); has {
@@ -194,7 +212,7 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	}
 	v.Version++
 	v.Signer = ent
-	if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v.Version, v.Metadata, v.Members, v.KeyHistory, ent)); err != nil {
+	if v.Signature, err = requireSignature(d, pub, vaultMessage(vid, v, ent)); err != nil {
 		return nil, err
 	}
 	v.UpdatedTime = now
@@ -258,11 +276,22 @@ func vaultResponse(v *vault, ent string) *logical.Response {
 	for _, id := range ids {
 		members = append(members, map[string]interface{}{
 			"entity": id, "role": v.Members[id].Role,
-			"wrapped_vault_key": base64.StdEncoding.EncodeToString(v.Members[id].WrappedVaultKey),
+			"wrapped_vault_key":  base64.StdEncoding.EncodeToString(v.Members[id].WrappedVaultKey),
+			"public_key":         base64.StdEncoding.EncodeToString(v.Members[id].PublicKey),
+			"signing_public_key": base64.StdEncoding.EncodeToString(v.Members[id].SigningPublicKey),
+		})
+	}
+	former := []interface{}{}
+	for _, f := range v.FormerMembers {
+		former = append(former, map[string]interface{}{
+			"entity": f.Entity, "role": f.Role, "removed_at": f.RemovedAt,
+			"signing_public_key": base64.StdEncoding.EncodeToString(f.SigningPublicKey),
 		})
 	}
 	return &logical.Response{Data: map[string]interface{}{
 		"members":            members,
+		"former_members":     former,
+		"rotation_pending":   v.RotationPending,
 		"signer":             v.Signer,
 		"key_history":        base64.StdEncoding.EncodeToString(v.KeyHistory),
 		"signature":          base64.StdEncoding.EncodeToString(v.Signature),

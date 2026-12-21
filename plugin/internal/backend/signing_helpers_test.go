@@ -65,6 +65,7 @@ func autosign(t *testing.T, b logical.Backend, s logical.Storage, op logical.Ope
 		}
 		delete(data, "signature")
 		delete(data, "prev_hash")
+		delete(data, "vault_version")
 	}
 	defer func() {
 		if sig, ok := data["signature"].(string); ok {
@@ -122,10 +123,14 @@ func autosign(t *testing.T, b logical.Backend, s logical.Storage, op logical.Ope
 			}
 			meta := dec(t, data["encrypted_metadata"])
 			if !exists {
-				members := map[string]vaultMember{ent: {Role: "owner", WrappedVaultKey: dec(t, data["wrapped_vault_key"])}}
-				data["signature"] = sigB64(key, vaultMessage(id, 1, meta, members, nil, ent))
+				var a account
+				getJSON(ctx, s, accountStoragePrefix+ent, &a)
+				members := map[string]vaultMember{ent: {Role: "owner", WrappedVaultKey: dec(t, data["wrapped_vault_key"]), PublicKey: a.PublicKey, SigningPublicKey: a.SigningPublicKey}}
+				data["signature"] = sigB64(key, vaultMessage(id, &vault{Version: 1, Metadata: meta, Members: members}, ent))
 			} else {
-				data["signature"] = sigB64(key, vaultMessage(id, intOf(data["expected_version"])+1, meta, v.Members, v.KeyHistory, ent))
+				next := v
+				next.Version, next.Metadata = intOf(data["expected_version"])+1, meta
+				data["signature"] = sigB64(key, vaultMessage(id, &next, ent))
 			}
 		}
 		return
@@ -143,14 +148,19 @@ func autosign(t *testing.T, b logical.Backend, s logical.Storage, op logical.Ope
 		if data["prev_hash"] == nil {
 			data["prev_hash"] = base64.StdEncoding.EncodeToString(prev)
 		}
+		var vv vault
+		getJSON(ctx, s, vaultKey(vID), &vv)
+		if data["vault_version"] == nil {
+			data["vault_version"] = vv.Version
+		}
 		switch op {
 		case logical.UpdateOperation:
 			if data["envelope"] == nil {
 				return
 			}
-			data["signature"] = sigB64(key, itemMessage(vID, iID, version, dec(t, data["prev_hash"]), dec(t, data["envelope"]), false, ent))
+			data["signature"] = sigB64(key, itemMessage(vID, iID, version, intOf(data["vault_version"]), dec(t, data["prev_hash"]), dec(t, data["envelope"]), false, ent))
 		case logical.DeleteOperation:
-			data["signature"] = sigB64(key, itemMessage(vID, iID, version, dec(t, data["prev_hash"]), nil, true, ent))
+			data["signature"] = sigB64(key, itemMessage(vID, iID, version, intOf(data["vault_version"]), dec(t, data["prev_hash"]), nil, true, ent))
 		}
 	}
 }

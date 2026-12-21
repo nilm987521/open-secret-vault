@@ -17,7 +17,7 @@ import (
 //	"OSV-SIG" 0x00 || len(label):u8 || label || ( len(field):u32-BE || field )*
 
 const (
-	accountSchemaVersion = 2
+	accountSchemaVersion = 3
 	hashLen              = 32
 	signatureLen         = ed25519.SignatureSize
 )
@@ -43,7 +43,7 @@ func (m *message) u64(n uint64) *message {
 func sha(b []byte) []byte { h := sha256.Sum256(b); return h[:] }
 
 func accountMessage(a *account) []byte {
-	return newMessage("account/v2").
+	return newMessage("account/v3").
 		u64(uint64(a.Version)).
 		u64(uint64(a.SchemaVersion)).
 		bytes(a.PublicKey).
@@ -56,43 +56,59 @@ func accountMessage(a *account) []byte {
 		u64(uint64(a.KDFParallelism)).b
 }
 
-// membersDigest 依 entity id 排序後，對 (entity, role, SHA-256(wrapped_vault_key)) 做雜湊。
+// membersDigest 依 entity id 排序後，對 (entity, role, SHA-256(wrapped_vault_key), public_key, signing_public_key) 做雜湊。
 func membersDigest(members map[string]vaultMember) []byte {
 	ids := make([]string, 0, len(members))
 	for id := range members {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	m := newMessage("members/v2")
+	m := newMessage("members/v3")
 	for _, id := range ids {
-		m.str(id).str(members[id].Role).bytes(sha(members[id].WrappedVaultKey))
+		x := members[id]
+		m.str(id).str(x.Role).bytes(sha(x.WrappedVaultKey)).bytes(x.PublicKey).bytes(x.SigningPublicKey)
 	}
 	return sha(m.b)
 }
 
-func vaultMessage(vid string, version int, meta []byte, members map[string]vaultMember, keyHistory []byte, signer string) []byte {
-	return newMessage("vault/v2").str(vid).u64(uint64(version)).bytes(sha(meta)).bytes(membersDigest(members)).bytes(sha(keyHistory)).str(signer).b
+// formerMembersDigest 依清單順序雜湊：清單只增不減，順序本身是紀錄的一部分。
+func formerMembersDigest(former []formerMember) []byte {
+	m := newMessage("former-members/v3")
+	for _, x := range former {
+		m.str(x.Entity).str(x.Role).bytes(x.SigningPublicKey).u64(uint64(x.RemovedAt))
+	}
+	return sha(m.b)
+}
+
+func b2u(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// vaultMessage 涵蓋 Vault 紀錄所有會影響信任的欄位。
+func vaultMessage(vid string, v *vault, signer string) []byte {
+	return newMessage("vault/v3").str(vid).u64(uint64(v.Version)).bytes(sha(v.Metadata)).
+		bytes(membersDigest(v.Members)).bytes(formerMembersDigest(v.FormerMembers)).
+		bytes(sha(v.KeyHistory)).u64(b2u(v.RotationPending)).str(signer).b
 }
 
 // accountRotationMessage 是輪替簽章金鑰時，「舊」金鑰必須簽的內容（表示同意換成新金鑰）。
 func accountRotationMessage(oldSigningKey, accountMsg []byte) []byte {
-	return newMessage("account-rotation/v2").bytes(oldSigningKey).bytes(accountMsg).b
+	return newMessage("account-rotation/v3").bytes(oldSigningKey).bytes(accountMsg).b
 }
 
 func vaultDeleteMessage(vid string, expectedVersion int, signer string) []byte {
-	return newMessage("vault-delete/v2").str(vid).u64(uint64(expectedVersion)).str(signer).b
+	return newMessage("vault-delete/v3").str(vid).u64(uint64(expectedVersion)).str(signer).b
 }
 
-func itemMessage(vid, iid string, version int, prevHash, envelope []byte, deleted bool, signer string) []byte {
+func itemMessage(vid, iid string, version, vaultVersion int, prevHash, envelope []byte, deleted bool, signer string) []byte {
 	envHash := make([]byte, hashLen)
 	if !deleted {
 		envHash = sha(envelope)
 	}
-	var del uint64
-	if deleted {
-		del = 1
-	}
-	return newMessage("item/v2").str(vid).str(iid).u64(uint64(version)).bytes(prevHash).bytes(envHash).u64(del).str(signer).b
+	return newMessage("item/v3").str(vid).str(iid).u64(uint64(version)).u64(uint64(vaultVersion)).bytes(prevHash).bytes(envHash).u64(b2u(deleted)).str(signer).b
 }
 
 // verifySig 以 Ed25519 驗證。公鑰長度不對時視為失敗。
@@ -107,14 +123,23 @@ func errBadSignature() error {
 	return logical.CodedError(403, "invalid signature")
 }
 
-// signingKeyOf 取得呼叫者已註冊的簽章公鑰。沒有 Account 時無法寫入任何東西。
-func (b *osvBackend) signingKeyOf(ctx context.Context, s logical.Storage, ent string) ([]byte, error) {
+// registeredAccount 取得呼叫者已註冊的 Account。沒有 Account 時無法寫入任何東西。
+func (b *osvBackend) registeredAccount(ctx context.Context, s logical.Storage, ent string) (*account, error) {
 	a, err := b.loadAccount(ctx, s, ent)
 	if err != nil {
 		return nil, err
 	}
 	if a == nil || len(a.SigningPublicKey) != ed25519.PublicKeySize {
 		return nil, logical.CodedError(403, "register an account before writing")
+	}
+	return a, nil
+}
+
+// signingKeyOf 取得呼叫者已註冊的簽章公鑰。
+func (b *osvBackend) signingKeyOf(ctx context.Context, s logical.Storage, ent string) ([]byte, error) {
+	a, err := b.registeredAccount(ctx, s, ent)
+	if err != nil {
+		return nil, err
 	}
 	return a.SigningPublicKey, nil
 }

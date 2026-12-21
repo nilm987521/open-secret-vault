@@ -59,37 +59,52 @@ fn main() {
 
     let (epk, rpk, pubk, salt) = (b(1, 72), b(2, 80), b(3, 32), b(4, 16));
     let acct = sign::AccountRecord {
-        version: 3, schema_version: 2, public_key: &pubk, signing_public_key: &pk, encrypted_private_key: &epk,
+        version: 3, schema_version: 3, public_key: &pubk, signing_public_key: &pk, encrypted_private_key: &epk,
         recovery_wrapped_private_key: &rpk, kdf_salt: &salt, kdf_memory_kib: 65536, kdf_iterations: 3, kdf_parallelism: 4,
     };
     push("account", sign::account_message(&acct), serde_json::json!({
-        "kind": "account", "version": 3, "schema_version": 2,
+        "kind": "account", "version": 3, "schema_version": 3,
         "public_key_hex": hex::encode(&pubk), "encrypted_private_key_hex": hex::encode(&epk),
         "recovery_wrapped_private_key_hex": hex::encode(&rpk), "kdf_salt_hex": hex::encode(&salt),
         "kdf_memory_kib": 65536, "kdf_iterations": 3, "kdf_parallelism": 4,
     }));
 
     let (meta, wk1, wk2) = (b(9, 40), b(10, 60), b(11, 60));
-    let members = [Member { entity: "entity-2222", role: "reader", wrapped_vault_key: &wk2 }, Member { entity: ent, role: "owner", wrapped_vault_key: &wk1 }];
+    let (pk1, sk1, pk2, sk2, fsk) = (b(50, 32), pk.to_vec(), b(60, 32), b(70, 32), b(80, 32));
+    let members = [
+        Member { entity: "entity-2222", role: "reader", wrapped_vault_key: &wk2, public_key: &pk2, signing_public_key: &sk2 },
+        Member { entity: ent, role: "owner", wrapped_vault_key: &wk1, public_key: &pk1, signing_public_key: &sk1 },
+    ];
     let md = sign::members_digest(&members);
+    let former = [
+        sign::FormerMember { entity: "entity-3333", role: "writer", signing_public_key: &fsk, removed_at: 4 },
+        sign::FormerMember { entity: "entity-4444", role: "reader", signing_public_key: &sk2, removed_at: 6 },
+    ];
+    let fd = sign::former_members_digest(&former);
     let history = b(30, 49);
-    push("vault", sign::vault_message(vid, 2, &meta, &md, &history, ent), serde_json::json!({
-        "kind": "vault", "vault_id": vid, "version": 2, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
-        "key_history_hex": hex::encode(&history),
-        "members": [
-            {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2)},
-            {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1)},
+    let members_json = serde_json::json!([
+        {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2), "public_key_hex": hex::encode(&pk2), "signing_public_key_hex": hex::encode(&sk2)},
+        {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1), "public_key_hex": hex::encode(&pk1), "signing_public_key_hex": hex::encode(&sk1)},
+    ]);
+    let rec = |version, fd: &[u8; 32], history: &[u8], pending| sign::vault_message(&sign::VaultRecord {
+        vault_id: vid, version, encrypted_metadata: &meta, members_digest: &md, former_members_digest: fd, key_history: history, rotation_pending: pending, signer: ent,
+    });
+    push("vault", rec(7, &fd, &history, true), serde_json::json!({
+        "kind": "vault", "vault_id": vid, "version": 7, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
+        "key_history_hex": hex::encode(&history), "rotation_pending": true,
+        "members": members_json,
+        "former_members": [
+            {"entity": "entity-3333", "role": "writer", "signing_public_key_hex": hex::encode(&fsk), "removed_at": 4},
+            {"entity": "entity-4444", "role": "reader", "signing_public_key_hex": hex::encode(&sk2), "removed_at": 6},
         ],
-        "members_digest_hex": hex::encode(md),
+        "members_digest_hex": hex::encode(md), "former_members_digest_hex": hex::encode(fd),
     }));
-    push("vault_no_history", sign::vault_message(vid, 1, &meta, &md, &[], ent), serde_json::json!({
+    let fd0 = sign::former_members_digest(&[]);
+    push("vault_no_history", rec(1, &fd0, &[], false), serde_json::json!({
         "kind": "vault", "vault_id": vid, "version": 1, "encrypted_metadata_hex": hex::encode(&meta), "signer": ent,
-        "key_history_hex": "",
-        "members": [
-            {"entity": "entity-2222", "role": "reader", "wrapped_vault_key_hex": hex::encode(&wk2)},
-            {"entity": ent, "role": "owner", "wrapped_vault_key_hex": hex::encode(&wk1)},
-        ],
-        "members_digest_hex": hex::encode(md),
+        "key_history_hex": "", "rotation_pending": false,
+        "members": members_json, "former_members": [],
+        "members_digest_hex": hex::encode(md), "former_members_digest_hex": hex::encode(fd0),
     }));
     // 輪替：新金鑰簽帳號訊息，舊金鑰另外簽「同意輪替」。兩個簽章都固定。
     let old_key = SigningKey::from_seed(&core::array::from_fn::<u8, 32, _>(|i| 0x90 + i as u8)).unwrap();
@@ -107,15 +122,18 @@ fn main() {
 
     let env = b(20, 100);
     let zero = [0u8; 32];
-    let m1 = sign::item_message(vid, iid, 1, &zero, &env, false, ent);
+    let item = |version, vault_version, prev: &[u8; 32], envelope: &[u8], deleted| sign::item_message(&sign::ItemRecord {
+        vault_id: vid, item_id: iid, version, vault_version, prev_hash: prev, envelope, deleted, signer: ent,
+    });
+    let m1 = item(1, 1, &zero, &env, false);
     let h1 = sign::record_hash(&m1);
     push("item_first", m1, serde_json::json!({
-        "kind": "item", "vault_id": vid, "item_id": iid, "version": 1, "prev_hash_hex": hex::encode(zero),
+        "kind": "item", "vault_id": vid, "item_id": iid, "version": 1, "vault_version": 1, "prev_hash_hex": hex::encode(zero),
         "envelope_hex": hex::encode(&env), "deleted": false, "signer": ent,
     }));
-    let m2 = sign::item_message(vid, iid, 2, &h1, &[], true, ent);
+    let m2 = item(2, 7, &h1, &[], true);
     push("item_tombstone", m2.clone(), serde_json::json!({
-        "kind": "item", "vault_id": vid, "item_id": iid, "version": 2, "prev_hash_hex": hex::encode(h1),
+        "kind": "item", "vault_id": vid, "item_id": iid, "version": 2, "vault_version": 7, "prev_hash_hex": hex::encode(h1),
         "envelope_hex": "", "deleted": true, "signer": ent, "record_hash_hex": hex::encode(sign::record_hash(&m2)),
     }));
     fs::write(format!("{dir}/signing.json"), serde_json::to_string_pretty(&sig_cases).unwrap() + "\n").unwrap();

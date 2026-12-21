@@ -49,12 +49,26 @@ func TestSigningVectorsMatchRust(t *testing.T) {
 			for _, m := range c["members"].([]interface{}) {
 				mm := m.(map[string]interface{})
 				w, _ := hex.DecodeString(mm["wrapped_vault_key_hex"].(string))
-				members[mm["entity"].(string)] = vaultMember{Role: mm["role"].(string), WrappedVaultKey: w}
+				members[mm["entity"].(string)] = vaultMember{
+					Role: mm["role"].(string), WrappedVaultKey: w,
+					PublicKey: h(mm, "public_key_hex"), SigningPublicKey: h(mm, "signing_public_key_hex"),
+				}
+			}
+			var former []formerMember
+			for _, f := range c["former_members"].([]interface{}) {
+				ff := f.(map[string]interface{})
+				former = append(former, formerMember{Entity: ff["entity"].(string), Role: ff["role"].(string), SigningPublicKey: h(ff, "signing_public_key_hex"), RemovedAt: n(ff, "removed_at")})
+			}
+			if got := hex.EncodeToString(formerMembersDigest(former)); got != c["former_members_digest_hex"] {
+				t.Fatalf("%s: former members digest %s", name, got)
 			}
 			if got := hex.EncodeToString(membersDigest(members)); got != c["members_digest_hex"] {
 				t.Fatalf("%s: members digest %s", name, got)
 			}
-			msg = vaultMessage(c["vault_id"].(string), n(c, "version"), h(c, "encrypted_metadata_hex"), members, h(c, "key_history_hex"), c["signer"].(string))
+			msg = vaultMessage(c["vault_id"].(string), &vault{
+				Version: n(c, "version"), Metadata: h(c, "encrypted_metadata_hex"), Members: members, FormerMembers: former,
+				KeyHistory: h(c, "key_history_hex"), RotationPending: c["rotation_pending"].(bool),
+			}, c["signer"].(string))
 		case "account_rotation":
 			msg = accountRotationMessage(h(c, "old_signing_public_key_hex"), h(c, "account_message_hex"))
 			if !verifySig(h(c, "old_signing_public_key_hex"), msg, h(c, "old_key_signature_hex")) {
@@ -63,7 +77,7 @@ func TestSigningVectorsMatchRust(t *testing.T) {
 		case "vault_delete":
 			msg = vaultDeleteMessage(c["vault_id"].(string), n(c, "expected_version"), c["signer"].(string))
 		case "item":
-			msg = itemMessage(c["vault_id"].(string), c["item_id"].(string), n(c, "version"), h(c, "prev_hash_hex"), h(c, "envelope_hex"), c["deleted"].(bool), c["signer"].(string))
+			msg = itemMessage(c["vault_id"].(string), c["item_id"].(string), n(c, "version"), n(c, "vault_version"), h(c, "prev_hash_hex"), h(c, "envelope_hex"), c["deleted"].(bool), c["signer"].(string))
 			if want, ok := c["record_hash_hex"].(string); ok && hex.EncodeToString(sha(msg)) != want {
 				t.Fatalf("%s: record hash differs", name)
 			}
@@ -130,11 +144,11 @@ func TestWritesWithoutValidSignatureAreRejected(t *testing.T) {
 
 	// 3) Item 新版本與刪除標記
 	path := "vaults/" + vid + "/items/" + iid
-	_, err = rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "prev_hash": zero, "signature": badSig})
+	_, err = rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": zero, "signature": badSig})
 	if err == nil {
 		t.Fatal("item write with a bad signature accepted")
 	}
-	_, err = rawReq(b, s, logical.DeleteOperation, "alice", path, map[string]interface{}{"expected_version": 1, "prev_hash": zero, "signature": badSig})
+	_, err = rawReq(b, s, logical.DeleteOperation, "alice", path, map[string]interface{}{"expected_version": 1, "vault_version": 1, "prev_hash": zero, "signature": badSig})
 	if err == nil {
 		t.Fatal("tombstone with a bad signature accepted")
 	}
@@ -157,18 +171,18 @@ func TestSignatureIsBoundToTheContent(t *testing.T) {
 	prev := base64.StdEncoding.EncodeToString(head.RecordHash)
 
 	// 對版本 2、envelope A 的簽章，拿去送 envelope B
-	sigA := sigB64(key, itemMessage(vid, iid, 2, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))
-	if _, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 5), "expected_version": 1, "prev_hash": prev, "signature": sigA}); err == nil {
+	sigA := sigB64(key, itemMessage(vid, iid, 2, 1, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))
+	if _, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 5), "expected_version": 1, "vault_version": 1, "prev_hash": prev, "signature": sigA}); err == nil {
 		t.Fatal("signature reused for a different envelope")
 	}
 	// 對另一個 Item 的簽章
 	other := "000000000000000000000000000000b2"
-	sigOther := sigB64(key, itemMessage(vid, other, 2, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))
-	if _, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "prev_hash": prev, "signature": sigOther}); err == nil {
+	sigOther := sigB64(key, itemMessage(vid, other, 2, 1, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))
+	if _, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": prev, "signature": sigOther}); err == nil {
 		t.Fatal("signature reused for a different item")
 	}
 	// 正確的簽章可以通過（對照組）
-	if resp, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "prev_hash": prev, "signature": sigA}); err != nil || resp.IsError() {
+	if resp, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": prev, "signature": sigA}); err != nil || resp.IsError() {
 		t.Fatalf("valid signature rejected: %v %v", resp, err)
 	}
 }
@@ -187,17 +201,17 @@ func TestItemHashChain(t *testing.T) {
 	// 簽章正確，但 prev_hash 指向錯誤的前一版
 	wrong := make([]byte, hashLen)
 	wrong[0] = 1
-	sig := sigB64(key, itemMessage(vid, iid, 2, wrong, dec(t, b64(50, 4)), false, "alice"))
+	sig := sigB64(key, itemMessage(vid, iid, 2, 1, wrong, dec(t, b64(50, 4)), false, "alice"))
 	_, err := rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{
-		"envelope": b64(50, 4), "expected_version": 1, "prev_hash": base64.StdEncoding.EncodeToString(wrong), "signature": sig})
+		"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": base64.StdEncoding.EncodeToString(wrong), "signature": sig})
 	wantCode(t, err, http.StatusConflict)
 
 	// 正常寫入 v2，之後重放同一個（對 v1 合法的）請求
 	good := map[string]interface{}{"envelope": b64(50, 4), "expected_version": 1}
 	okReq(t, b, s, logical.UpdateOperation, "alice", path, good)
 	replay := map[string]interface{}{
-		"envelope": b64(50, 4), "expected_version": 1, "prev_hash": base64.StdEncoding.EncodeToString(h1.RecordHash),
-		"signature": sigB64(key, itemMessage(vid, iid, 2, h1.RecordHash, dec(t, b64(50, 4)), false, "alice")),
+		"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": base64.StdEncoding.EncodeToString(h1.RecordHash),
+		"signature": sigB64(key, itemMessage(vid, iid, 2, 1, h1.RecordHash, dec(t, b64(50, 4)), false, "alice")),
 	}
 	_, err = rawReq(b, s, logical.UpdateOperation, "alice", path, replay)
 	wantCode(t, err, http.StatusConflict)
@@ -297,7 +311,7 @@ func TestSigningKeyRotationNeedsBothKeys(t *testing.T) {
 		getJSON(t.Context(), s, vaultKey(vid), &v)
 		_, err := rawReq(b, s, logical.UpdateOperation, "alice", "vaults/"+vid, map[string]interface{}{
 			"encrypted_metadata": b64(40, 9), "expected_version": v.Version,
-			"signature": sigB64(k, vaultMessage(vid, v.Version+1, meta, v.Members, v.KeyHistory, "alice")),
+			"signature": sigB64(k, vaultMessage(vid, &vault{Version: v.Version + 1, Metadata: meta, Members: v.Members, FormerMembers: v.FormerMembers, KeyHistory: v.KeyHistory, RotationPending: v.RotationPending}, "alice")),
 		})
 		return err
 	}
@@ -318,10 +332,12 @@ func TestVaultKeyRotationIsSignedAndStored(t *testing.T) {
 
 	meta, wk, hist := dec(t, b64(40, 8)), dec(t, b64(80, 9)), dec(t, b64(49, 7))
 	send := func(sigHist []byte) (*logical.Response, error) {
-		members := map[string]vaultMember{"alice": {Role: "owner", WrappedVaultKey: wk}}
+		var a account
+		getJSON(t.Context(), s, accountStoragePrefix+"alice", &a)
+		members := map[string]vaultMember{"alice": {Role: "owner", WrappedVaultKey: wk, PublicKey: a.PublicKey, SigningPublicKey: a.SigningPublicKey}}
 		return rawReq(b, s, logical.UpdateOperation, "alice", "vaults/"+vid, map[string]interface{}{
 			"encrypted_metadata": b64s(meta), "wrapped_vault_key": b64s(wk), "key_history": b64s(hist), "expected_version": 1,
-			"signature": sigB64(key, vaultMessage(vid, 2, meta, members, sigHist, "alice")),
+			"signature": sigB64(key, vaultMessage(vid, &vault{Version: 2, Metadata: meta, Members: members, KeyHistory: sigHist}, "alice")),
 		})
 	}
 	// 簽章涵蓋的 key_history 與送出的不同（有人換掉歷史）：拒絕

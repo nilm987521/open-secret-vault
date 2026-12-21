@@ -139,6 +139,7 @@ func TestAccountValidation(t *testing.T) {
 		"huge memory":        func(m map[string]interface{}) { m["kdf_memory_kib"] = maxKDFMemoryKiB + 1 },
 		"memory below 8*p":   func(m map[string]interface{}) { m["kdf_memory_kib"] = 8; m["kdf_parallelism"] = 4 },
 		"old schema_version": func(m map[string]interface{}) { m["schema_version"] = 1 },
+		"v2 schema_version":  func(m map[string]interface{}) { m["schema_version"] = 2 },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

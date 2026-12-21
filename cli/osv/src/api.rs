@@ -2,7 +2,7 @@
 
 use crate::{
     account::AccountEnvelope,
-    vault::{Member, SignedVault},
+    vault::{FormerMember, Member, SignedVault},
 };
 use anyhow::{Context, Result, bail};
 use data_encoding::BASE64;
@@ -43,11 +43,23 @@ pub struct StoredAccount {
 #[derive(Debug, Clone)]
 pub struct ItemRecord {
     pub version: u64,
+    /// 簽章者寫入當時看到的 Vault 紀錄版本，在簽章內。
+    pub vault_version: u64,
     pub envelope: Vec<u8>,
     pub deleted: bool,
     pub prev_hash: Vec<u8>,
     pub signature: Vec<u8>,
     pub signer: String,
+}
+
+/// `put_item` 的內容。
+pub struct ItemWrite<'a> {
+    pub envelope: &'a [u8],
+    /// `None` 表示新增 Item。
+    pub expected_version: Option<u64>,
+    pub vault_version: u64,
+    pub prev_hash: &'a [u8; 32],
+    pub signature: &'a [u8],
 }
 
 fn b64(d: &Value, key: &str) -> Result<Vec<u8>> {
@@ -148,13 +160,26 @@ impl Api {
                 entity: m["entity"].as_str().context("malformed member")?.into(),
                 role: m["role"].as_str().context("malformed member")?.into(),
                 wrapped_vault_key: b64(m, "wrapped_vault_key")?,
+                public_key: b64(m, "public_key")?,
+                signing_public_key: b64(m, "signing_public_key")?,
+            });
+        }
+        let mut former_members = vec![];
+        for f in d["former_members"].as_array().context("missing former_members")? {
+            former_members.push(FormerMember {
+                entity: f["entity"].as_str().context("malformed former member")?.into(),
+                role: f["role"].as_str().context("malformed former member")?.into(),
+                signing_public_key: b64(f, "signing_public_key")?,
+                removed_at: f["removed_at"].as_u64().context("malformed former member")?,
             });
         }
         Ok(Some(SignedVault {
             version: d["version"].as_u64().context("missing version")?,
             encrypted_metadata: b64(&d, "encrypted_metadata")?,
             members,
+            former_members,
             key_history: b64(&d, "key_history").unwrap_or_default(),
+            rotation_pending: d["rotation_pending"].as_bool().context("missing rotation_pending")?,
             signer: d["signer"].as_str().context("missing signer")?.into(),
             signature: b64(&d, "signature")?,
         }))
@@ -206,6 +231,7 @@ impl Api {
         if s == 404 { return Ok(None); }
         Ok(Some(ItemRecord {
             version: d["version"].as_u64().context("missing version")?,
+            vault_version: d["vault_version"].as_u64().context("missing vault_version")?,
             envelope: b64(&d, "envelope")?,
             deleted: d["deleted"].as_bool().unwrap_or(false),
             prev_hash: b64(&d, "prev_hash")?,
@@ -214,18 +240,28 @@ impl Api {
         }))
     }
 
-    /// 新增（`expected_version` 為 `None`）或寫入新版本。`prev_hash` 與 `signature` 由呼叫端算好。
+    /// 新增（`expected_version` 為 `None`）或寫入新版本。簽章與雜湊由呼叫端算好。
     /// 成功時回傳新版本號。
-    pub fn put_item(&self, vault: &str, item: &str, envelope: &[u8], expected_version: Option<u64>, prev_hash: &[u8; 32], signature: &[u8]) -> Result<u64> {
-        let mut body = json!({"envelope": BASE64.encode(envelope), "prev_hash": BASE64.encode(prev_hash), "signature": BASE64.encode(signature)});
-        if let Some(v) = expected_version { body["expected_version"] = v.into(); }
+    pub fn put_item(&self, vault: &str, item: &str, w: &ItemWrite) -> Result<u64> {
+        let mut body = json!({
+            "envelope": BASE64.encode(w.envelope),
+            "vault_version": w.vault_version,
+            "prev_hash": BASE64.encode(w.prev_hash),
+            "signature": BASE64.encode(w.signature),
+        });
+        if let Some(v) = w.expected_version { body["expected_version"] = v.into(); }
         let (_, d) = self.call("PUT", &format!("vaults/{vault}/items/{item}"), &[], Some(&body))?;
         d["version"].as_u64().context("missing version in response")
     }
 
     /// 寫入刪除標記（一個帶簽章的新版本）。
-    pub fn delete_item(&self, vault: &str, item: &str, expected_version: u64, prev_hash: &[u8; 32], signature: &[u8]) -> Result<()> {
-        let q = [("expected_version", expected_version.to_string()), ("prev_hash", BASE64.encode(prev_hash)), ("signature", BASE64.encode(signature))];
+    pub fn delete_item(&self, vault: &str, item: &str, expected_version: u64, vault_version: u64, prev_hash: &[u8; 32], signature: &[u8]) -> Result<()> {
+        let q = [
+            ("expected_version", expected_version.to_string()),
+            ("vault_version", vault_version.to_string()),
+            ("prev_hash", BASE64.encode(prev_hash)),
+            ("signature", BASE64.encode(signature)),
+        ];
         self.call("DELETE", &format!("vaults/{vault}/items/{item}"), &q, None)?;
         Ok(())
     }

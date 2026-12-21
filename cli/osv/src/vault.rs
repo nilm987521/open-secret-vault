@@ -48,6 +48,18 @@ pub struct Member {
     pub entity: String,
     pub role: String,
     pub wrapped_vault_key: Vec<u8>,
+    /// 成員的兩把公鑰，寫進 owner 簽章的名單。
+    pub public_key: Vec<u8>,
+    pub signing_public_key: Vec<u8>,
+}
+
+/// 被移除的成員。他在 `removed_at` 之前的 Vault 版本下寫的內容仍然有效。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormerMember {
+    pub entity: String,
+    pub role: String,
+    pub signing_public_key: Vec<u8>,
+    pub removed_at: u64,
 }
 
 /// 伺服器上的 Vault 紀錄，連同擁有者的簽章（ADR-0004）。
@@ -56,8 +68,12 @@ pub struct SignedVault {
     pub version: u64,
     pub encrypted_metadata: Vec<u8>,
     pub members: Vec<Member>,
+    /// 只增不減，順序是紀錄的一部分。
+    pub former_members: Vec<FormerMember>,
     /// 舊 Vault Key，以目前的 Vault Key 加密（輪替過才有）。
     pub key_history: Vec<u8>,
+    /// 有成員被移除後尚未輪替 Vault Key。
+    pub rotation_pending: bool,
     pub signer: String,
     pub signature: Vec<u8>,
 }
@@ -65,9 +81,43 @@ pub struct SignedVault {
 impl SignedVault {
     /// 簽章訊息；也是 Seen-state 記錄的雜湊的來源。
     pub fn message(&self, vault_id: &str) -> Vec<u8> {
-        let ms: Vec<sign::Member> =
-            self.members.iter().map(|m| sign::Member { entity: &m.entity, role: &m.role, wrapped_vault_key: &m.wrapped_vault_key }).collect();
-        sign::vault_message(vault_id, self.version, &self.encrypted_metadata, &sign::members_digest(&ms), &self.key_history, &self.signer)
+        let ms: Vec<sign::Member> = self
+            .members
+            .iter()
+            .map(|m| sign::Member {
+                entity: &m.entity,
+                role: &m.role,
+                wrapped_vault_key: &m.wrapped_vault_key,
+                public_key: &m.public_key,
+                signing_public_key: &m.signing_public_key,
+            })
+            .collect();
+        let fs: Vec<sign::FormerMember> = self
+            .former_members
+            .iter()
+            .map(|f| sign::FormerMember { entity: &f.entity, role: &f.role, signing_public_key: &f.signing_public_key, removed_at: f.removed_at })
+            .collect();
+        sign::vault_message(&sign::VaultRecord {
+            vault_id,
+            version: self.version,
+            encrypted_metadata: &self.encrypted_metadata,
+            members_digest: &sign::members_digest(&ms),
+            former_members_digest: &sign::former_members_digest(&fs),
+            key_history: &self.key_history,
+            rotation_pending: self.rotation_pending,
+            signer: &self.signer,
+        })
+    }
+}
+
+/// 擁有者自己的名單項目：公鑰就是自己目前的兩把公鑰。
+fn owner_member(keys: &AccountKeys, entity: &str, wrapped_vault_key: Vec<u8>) -> Member {
+    Member {
+        entity: entity.into(),
+        role: "owner".into(),
+        wrapped_vault_key,
+        public_key: keys.public_key().to_bytes().to_vec(),
+        signing_public_key: keys.verifying_key().to_bytes().to_vec(),
     }
 }
 
@@ -81,8 +131,10 @@ pub fn create(keys: &AccountKeys, entity: &str, vault_id: &str, name: &str) -> R
     let mut v = SignedVault {
         version: 1,
         encrypted_metadata: enc,
-        members: vec![Member { entity: entity.into(), role: "owner".into(), wrapped_vault_key: wrapped }],
+        members: vec![owner_member(keys, entity, wrapped)],
+        former_members: vec![],
         key_history: vec![],
+        rotation_pending: false,
         signer: entity.into(),
         signature: vec![],
     };
@@ -154,8 +206,10 @@ pub fn rotate(new_keys: &AccountKeys, entity: &str, vault_id: &str, opened: &Ope
     let mut v = SignedVault {
         version: opened.version + 1,
         encrypted_metadata: enc,
-        members: vec![Member { entity: entity.into(), role: "owner".into(), wrapped_vault_key: wrapped }],
+        members: vec![owner_member(new_keys, entity, wrapped)],
+        former_members: vec![],
         key_history: aead::encrypt(&vk, &aad_history(vault_id), &raw)?,
+        rotation_pending: false,
         signer: entity.into(),
         signature: vec![],
     };
@@ -222,8 +276,20 @@ mod tests {
         t.members[0].role = "reader".into();
         assert!(open(&k, "me", &id, &t).is_err(), "roles are signed");
         let mut t = v.clone();
-        t.members.push(Member { entity: "mallory".into(), role: "owner".into(), wrapped_vault_key: vec![1; 60] });
+        t.members.push(Member { entity: "mallory".into(), role: "owner".into(), wrapped_vault_key: vec![1; 60], public_key: vec![2; 32], signing_public_key: vec![3; 32] });
         assert!(open(&k, "me", &id, &t).is_err(), "added members are signed");
+        let mut t = v.clone();
+        t.members[0].public_key[0] ^= 1;
+        assert!(open(&k, "me", &id, &t).is_err(), "member public keys are signed");
+        let mut t = v.clone();
+        t.members[0].signing_public_key[0] ^= 1;
+        assert!(open(&k, "me", &id, &t).is_err(), "member signing keys are signed");
+        let mut t = v.clone();
+        t.rotation_pending = true;
+        assert!(open(&k, "me", &id, &t).is_err(), "rotation_pending is signed");
+        let mut t = v.clone();
+        t.former_members.push(FormerMember { entity: "mallory".into(), role: "writer".into(), signing_public_key: vec![9; 32], removed_at: 2 });
+        assert!(open(&k, "me", &id, &t).is_err(), "former members are signed");
         // metadata 與 key 不能跨 Vault 拼湊
         let other = create(&k, "me", &id, "Other").unwrap();
         let mut t = v.clone();

@@ -230,7 +230,7 @@ VV=$(curl -sf -H "$TH" "$A/osv/vaults/$VID" | python3 -c "import json,sys;print(
 attack "vault delete without a signature" -X DELETE "$A/osv/vaults/$VID?expected_version=$VV"
 attack "vault delete with a bad signature" -X DELETE "$A/osv/vaults/$VID?expected_version=$VV&signature=$(printf 'A%.0s' {1..86})%3D%3D"
 FID=$(python3 -c "print('f'*32)")
-attack "item write with a bad signature" -X PUT "$A/osv/vaults/$VID/items/$FID" -d "{\"envelope\":\"AAAA\",\"prev_hash\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(32)).decode())")\",\"signature\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(64)).decode())")\"}"
+attack "item write with a bad signature" -X PUT "$A/osv/vaults/$VID/items/$FID" -d "{\"envelope\":\"AAAA\",\"vault_version\":1,\"prev_hash\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(32)).decode())")\",\"signature\":\"$(python3 -c "import base64;print(base64.b64encode(bytes(64)).decode())")\"}"
 [ "$($B read 'op://Personal/DB%20Prod/password')" = Sup3r-s3cret ] || fail "data changed by the token-only attacker"
 echo "$PW" | ( $B lock >/dev/null; $B unlock --password-stdin >/dev/null ) || fail "account no longer unlocks after the attack attempts"
 

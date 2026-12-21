@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const MIN_PASSWORD_CHARS: usize = 10;
 
 /// 客戶端可接受的 KDF 參數範圍。伺服器若被攻破，可能回傳過弱的參數誘使客戶端降級，
@@ -68,7 +68,7 @@ pub fn check_password(pw: &str) -> Result<()> {
 }
 
 /// 進 KDF 之前先做 NFKC 正規化：同一個密碼在不同平臺、輸入法（NFC 與 NFD、全形與半形）下
-/// 位元組不同，會讓使用者換裝置後解不開。這個規則是 schema v2 的一部分，不能再改。
+/// 位元組不同，會讓使用者換裝置後解不開。這個規則從 schema v2 起就是格式的一部分，不能再改。
 fn password_bytes(pw: &str) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(pw.nfkc().collect::<String>().into_bytes())
 }

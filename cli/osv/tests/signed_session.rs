@@ -90,6 +90,7 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
         },
         ("PUT", ["vaults", id]) if st.vaults.contains_key(*id) => {
             // 輪替：更新既有的 Vault（成員的包裝金鑰、metadata、key_history 與簽章）
+            let (pk, spk) = (st.account["public_key"].clone(), st.account["signing_public_key"].clone());
             let v = st.vaults.get_mut(*id).unwrap();
             let version = body["expected_version"].as_u64().unwrap() + 1;
             v["version"] = version.into();
@@ -97,14 +98,18 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
             v["key_history"] = body["key_history"].clone();
             v["signature"] = body["signature"].clone();
             v["members"][0]["wrapped_vault_key"] = body["wrapped_vault_key"].clone();
+            // 與外掛一致：名單裡自己的公鑰跟著目前註冊的 Account
+            v["members"][0]["public_key"] = pk;
+            v["members"][0]["signing_public_key"] = spk;
             (200, json!({"version": version}))
         }
         ("PUT", ["vaults", id]) => {
             let (wk, meta, sig) = (body["wrapped_vault_key"].clone(), body["encrypted_metadata"].clone(), body["signature"].clone());
+            let (pk, spk) = (st.account["public_key"].clone(), st.account["signing_public_key"].clone());
             st.vaults.insert(
                 id.to_string(),
-                json!({"version": 1, "encrypted_metadata": meta, "signer": ENTITY, "signature": sig,
-                       "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk}]}),
+                json!({"version": 1, "encrypted_metadata": meta, "signer": ENTITY, "signature": sig, "former_members": [], "rotation_pending": false,
+                       "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk, "public_key": pk, "signing_public_key": spk}]}),
             );
             (200, json!({"version": 1}))
         }
@@ -131,14 +136,14 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
             }
             let recs = st.items.entry((vid.to_string(), iid.to_string())).or_default();
             let n = recs.len() + 1;
-            recs.push(json!({"version": n, "envelope": body["envelope"], "deleted": false, "prev_hash": body["prev_hash"], "signature": body["signature"], "signer": ENTITY}));
+            recs.push(json!({"version": n, "vault_version": body["vault_version"], "envelope": body["envelope"], "deleted": false, "prev_hash": body["prev_hash"], "signature": body["signature"], "signer": ENTITY}));
             (200, json!({"version": n}))
         }
         ("DELETE", ["vaults", vid, "items", iid]) => {
             let recs = st.items.get_mut(&(vid.to_string(), iid.to_string())).unwrap();
             let n = recs.len() + 1;
             let q = |k: &str| query(target, k).map(|v| v.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=")).unwrap_or_default();
-            recs.push(json!({"version": n, "envelope": "", "deleted": true, "prev_hash": q("prev_hash"), "signature": q("signature"), "signer": ENTITY}));
+            recs.push(json!({"version": n, "vault_version": q("vault_version").parse::<u64>().unwrap(), "envelope": "", "deleted": true, "prev_hash": q("prev_hash"), "signature": q("signature"), "signer": ENTITY}));
             (200, Value::Null)
         }
         _ => (404, Value::Null),
@@ -277,7 +282,7 @@ fn a_forged_tombstone_is_rejected() {
         let mut st = r.store.lock().unwrap();
         let key = (v.id.clone(), id.clone());
         let recs = st.items.get_mut(&key).unwrap();
-        recs.push(json!({"version": 2, "envelope": "", "deleted": true, "prev_hash": BASE64.encode(&[0u8; 32]), "signature": BASE64.encode(&[7u8; 64]), "signer": ENTITY}));
+        recs.push(json!({"version": 2, "vault_version": 1, "envelope": "", "deleted": true, "prev_hash": BASE64.encode(&[0u8; 32]), "signature": BASE64.encode(&[7u8; 64]), "signer": ENTITY}));
     }
     let e = err(s.items(&v));
     assert!(e.contains("invalid signature"), "{e}");
@@ -310,11 +315,13 @@ fn forged_and_vanishing_vaults_are_detected() {
     let mallory = AccountKeys::generate().unwrap();
     let fid = osv::vault::new_id().unwrap();
     let forged = osv::vault::create(&mallory, ENTITY, &fid, "Personal").unwrap();
-    let wk = BASE64.encode(&forged.members[0].wrapped_vault_key);
+    let m = &forged.members[0];
+    let (wk, pk, spk) = (BASE64.encode(&m.wrapped_vault_key), BASE64.encode(&m.public_key), BASE64.encode(&m.signing_public_key));
     r.store.lock().unwrap().vaults.insert(
         fid.clone(),
         json!({"version": 1, "encrypted_metadata": BASE64.encode(&forged.encrypted_metadata), "signer": ENTITY, "signature": BASE64.encode(&forged.signature),
-               "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk}]}),
+               "former_members": [], "rotation_pending": false,
+               "members": [{"entity": ENTITY, "role": "owner", "wrapped_vault_key": wk, "public_key": pk, "signing_public_key": spk}]}),
     );
     let e = err(s.vaults());
     assert!(e.contains("invalid signature") && e.contains(&fid), "{e}");
@@ -457,21 +464,26 @@ fn after_rotation_a_latest_version_signed_by_the_retired_key_is_rejected() {
     let v = s.resolve_vault(&vid).unwrap();
     let head = s.resolve_item(&v, &db).unwrap();
     let env = osv::item::seal(&v.key, &vid, &db, head.version + 1, &item("db", "attacker-value")).unwrap();
-    let msg = crypto::sign::item_message(&vid, &db, head.version + 1, &head.hash, &env, false, ENTITY);
+    let msg_for = |deleted: bool, envelope: &[u8]| {
+        crypto::sign::item_message(&crypto::sign::ItemRecord {
+            vault_id: &vid, item_id: &db, version: head.version + 1, vault_version: v.version, prev_hash: &head.hash, envelope, deleted, signer: ENTITY,
+        })
+    };
+    let msg = msg_for(false, &env);
     {
         let mut st = r.store.lock().unwrap();
         let recs = st.items.get_mut(&(vid.clone(), db.clone())).unwrap();
-        recs.push(json!({"version": head.version + 1, "envelope": BASE64.encode(&env), "deleted": false,
+        recs.push(json!({"version": head.version + 1, "vault_version": v.version, "envelope": BASE64.encode(&env), "deleted": false,
                          "prev_hash": BASE64.encode(&head.hash), "signature": BASE64.encode(&old.signing.sign(&msg)), "signer": ENTITY}));
     }
     let e = err(s.resolve_item(&v, &db));
     assert!(e.contains("retired key"), "{e}");
     // 同一把金鑰簽的刪除標記（想藏起這個 Item）也一樣
-    let tomb = crypto::sign::item_message(&vid, &db, head.version + 1, &head.hash, &[], true, ENTITY);
+    let tomb = msg_for(true, &[]);
     {
         let mut st = r.store.lock().unwrap();
         let recs = st.items.get_mut(&(vid.clone(), db.clone())).unwrap();
-        *recs.last_mut().unwrap() = json!({"version": head.version + 1, "envelope": "", "deleted": true,
+        *recs.last_mut().unwrap() = json!({"version": head.version + 1, "vault_version": v.version, "envelope": "", "deleted": true,
                          "prev_hash": BASE64.encode(&head.hash), "signature": BASE64.encode(&old.signing.sign(&tomb)), "signer": ENTITY});
     }
     let e = err(s.items(&v));

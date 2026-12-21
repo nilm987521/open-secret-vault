@@ -3,7 +3,7 @@
 use crate::{
     account,
     agent::client::Client,
-    api::{Api, ItemRecord, is_conflict},
+    api::{Api, ItemRecord, ItemWrite, is_conflict},
     item::{self, Item, Merge},
     keys::AccountKeys,
     seen::SeenState,
@@ -137,7 +137,16 @@ impl Session {
     fn verify_item(&self, v: &VaultInfo, id: &str, rec: &ItemRecord, latest: bool, strict: bool) -> Result<([u8; 32], Option<Item>, usize)> {
         let bad = |what: &str| anyhow::anyhow!("item {id} version {}: {what}", rec.version);
         let prev: [u8; 32] = rec.prev_hash.as_slice().try_into().map_err(|_| bad("malformed prev_hash"))?;
-        let msg = sign::item_message(&v.id, id, rec.version, &prev, &rec.envelope, rec.deleted, &rec.signer);
+        let msg = sign::item_message(&sign::ItemRecord {
+            vault_id: &v.id,
+            item_id: id,
+            version: rec.version,
+            vault_version: rec.vault_version,
+            prev_hash: &prev,
+            envelope: &rec.envelope,
+            deleted: rec.deleted,
+            signer: &rec.signer,
+        });
         let generation = std::iter::once(self.keys.verifying_key())
             .chain(self.keys.history.iter().map(|h| h.verifying.clone()))
             .position(|k| k.verify(&msg, &rec.signature).is_ok())
@@ -258,11 +267,25 @@ impl Session {
         Ok((ids.len(), versions))
     }
 
+    /// 我們自己寫入的版本的簽章訊息，`vault_version` 為目前看到的 Vault 紀錄版本。
+    fn item_msg(&self, v: &VaultInfo, item_id: &str, version: u64, prev: &[u8; 32], envelope: &[u8], deleted: bool) -> Vec<u8> {
+        sign::item_message(&sign::ItemRecord {
+            vault_id: &v.id,
+            item_id,
+            version,
+            vault_version: v.version,
+            prev_hash: prev,
+            envelope,
+            deleted,
+            signer: &self.entity,
+        })
+    }
+
     pub fn create_item(&self, v: &VaultInfo, item: &Item) -> Result<String> {
         let id = vault::new_id()?;
         let env = item::seal(&v.key, &v.id, &id, 1, item)?;
-        let msg = sign::item_message(&v.id, &id, 1, &NO_PREV, &env, false, &self.entity);
-        self.api.put_item(&v.id, &id, &env, None, &NO_PREV, &self.keys.signing.sign(&msg))?;
+        let msg = self.item_msg(v, &id, 1, &NO_PREV, &env, false);
+        self.api.put_item(&v.id, &id, &ItemWrite { envelope: &env, expected_version: None, vault_version: v.version, prev_hash: &NO_PREV, signature: &self.keys.signing.sign(&msg) })?;
         self.seen.borrow_mut().observe_item(&v.id, &id, 1, &sign::record_hash(&msg), false, true)?;
         Ok(id)
     }
@@ -273,8 +296,8 @@ impl Session {
         let (mut base_item, mut expected, mut prev, mut edited) = (base.item.clone(), base.version, base.hash, edited);
         for _ in 0..MAX_RETRIES {
             let env = item::seal(&v.key, &v.id, id, expected + 1, &edited)?;
-            let msg = sign::item_message(&v.id, id, expected + 1, &prev, &env, false, &self.entity);
-            match self.api.put_item(&v.id, id, &env, Some(expected), &prev, &self.keys.signing.sign(&msg)) {
+            let msg = self.item_msg(v, id, expected + 1, &prev, &env, false);
+            match self.api.put_item(&v.id, id, &ItemWrite { envelope: &env, expected_version: Some(expected), vault_version: v.version, prev_hash: &prev, signature: &self.keys.signing.sign(&msg) }) {
                 Ok(n) => {
                     self.seen.borrow_mut().observe_item(&v.id, id, n, &sign::record_hash(&msg), false, true)?;
                     return Ok(n);
@@ -326,8 +349,8 @@ impl Session {
                     continue;
                 }
                 let env = item::seal(&v.key, &v.id, &s.id, rec.version + 1, &item)?;
-                let msg = sign::item_message(&v.id, &s.id, rec.version + 1, &hash, &env, false, &self.entity);
-                let n = self.api.put_item(&v.id, &s.id, &env, Some(rec.version), &hash, &self.keys.signing.sign(&msg))?;
+                let msg = self.item_msg(&v, &s.id, rec.version + 1, &hash, &env, false);
+                let n = self.api.put_item(&v.id, &s.id, &ItemWrite { envelope: &env, expected_version: Some(rec.version), vault_version: v.version, prev_hash: &hash, signature: &self.keys.signing.sign(&msg) })?;
                 self.seen.borrow_mut().observe_item(&v.id, &s.id, n, &sign::record_hash(&msg), false, true)?;
                 items += 1;
             }
@@ -337,8 +360,8 @@ impl Session {
 
     pub fn delete_item(&self, v: &VaultInfo, info: &ItemInfo) -> Result<()> {
         let version = info.version + 1;
-        let msg = sign::item_message(&v.id, &info.id, version, &info.hash, &[], true, &self.entity);
-        self.api.delete_item(&v.id, &info.id, info.version, &info.hash, &self.keys.signing.sign(&msg))?;
+        let msg = self.item_msg(v, &info.id, version, &info.hash, &[], true);
+        self.api.delete_item(&v.id, &info.id, info.version, v.version, &info.hash, &self.keys.signing.sign(&msg))?;
         self.seen.borrow_mut().observe_item(&v.id, &info.id, version, &sign::record_hash(&msg), true, true)?;
         Ok(())
     }

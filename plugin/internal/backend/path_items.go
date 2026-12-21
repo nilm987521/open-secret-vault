@@ -17,13 +17,14 @@ const maxEnvelopeLen = 256 * 1024
 // itemVersion 是 Item 的一次寫入。Envelope 包含 Item Key（以 Vault Key 包裝）與密文，
 // 對外掛而言是不透明位元組。刪除以 tombstone 版本表示，歷史保留。
 type itemVersion struct {
-	Version     int       `json:"version"`
-	Envelope    []byte    `json:"envelope,omitempty"`
-	Deleted     bool      `json:"deleted"`
-	CreatedTime time.Time `json:"created_time"`
-	CreatedBy   string    `json:"created_by"`
-	PrevHash    []byte    `json:"prev_hash"`
-	Signature   []byte    `json:"signature"`
+	Version      int       `json:"version"`
+	VaultVersion int       `json:"vault_version"` // 簽章者寫入當時看到的 Vault 紀錄版本
+	Envelope     []byte    `json:"envelope,omitempty"`
+	Deleted      bool      `json:"deleted"`
+	CreatedTime  time.Time `json:"created_time"`
+	CreatedBy    string    `json:"created_by"`
+	PrevHash     []byte    `json:"prev_hash"`
+	Signature    []byte    `json:"signature"`
 }
 
 type itemHead struct {
@@ -87,6 +88,7 @@ func (b *osvBackend) pathItem() *framework.Path {
 			"item_id":          itemIDField,
 			"envelope":         {Type: framework.TypeString, Description: "Item 的密文 Envelope（base64）。"},
 			"expected_version": {Type: framework.TypeInt, Description: "更新或刪除時必填；新增時不可帶。"},
+			"vault_version":    {Type: framework.TypeInt, Description: "寫入時簽章者看到的 Vault 紀錄版本；寫入必填，在簽章內。"},
 			"prev_hash":        {Type: framework.TypeString, Description: "前一版簽章訊息的 SHA-256（base64，32 bytes）；第一版為全零。"},
 			"signature":        signatureField,
 			"version":          {Type: framework.TypeInt, Description: "讀取時指定版本；預設為最新。"},
@@ -186,13 +188,17 @@ func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vi
 	if !bytes.Equal(prev, want) {
 		return nil, conflict("prev_hash does not match the current head")
 	}
+	vv, ok := d.GetOk("vault_version")
+	if !ok || vv.(int) < 1 {
+		return nil, logical.CodedError(400, "vault_version is required")
+	}
 	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	iv := &itemVersion{Version: head.Version + 1, Envelope: env, Deleted: deleted, CreatedTime: now, CreatedBy: ent, PrevHash: prev}
-	msg := itemMessage(vid, iid, iv.Version, prev, env, deleted, ent)
+	iv := &itemVersion{Version: head.Version + 1, VaultVersion: vv.(int), Envelope: env, Deleted: deleted, CreatedTime: now, CreatedBy: ent, PrevHash: prev}
+	msg := itemMessage(vid, iid, iv.Version, iv.VaultVersion, prev, env, deleted, ent)
 	if iv.Signature, err = requireSignature(d, pub, msg); err != nil {
 		return nil, err
 	}
@@ -271,13 +277,14 @@ func (b *osvBackend) itemRead(ctx context.Context, req *logical.Request, d *fram
 
 func itemResponse(iv *itemVersion) *logical.Response {
 	return &logical.Response{Data: map[string]interface{}{
-		"version":      iv.Version,
-		"envelope":     base64.StdEncoding.EncodeToString(iv.Envelope),
-		"deleted":      iv.Deleted,
-		"created_time": iv.CreatedTime.Format(time.RFC3339),
-		"created_by":   iv.CreatedBy,
-		"signer":       iv.CreatedBy,
-		"prev_hash":    base64.StdEncoding.EncodeToString(iv.PrevHash),
-		"signature":    base64.StdEncoding.EncodeToString(iv.Signature),
+		"version":       iv.Version,
+		"vault_version": iv.VaultVersion,
+		"envelope":      base64.StdEncoding.EncodeToString(iv.Envelope),
+		"deleted":       iv.Deleted,
+		"created_time":  iv.CreatedTime.Format(time.RFC3339),
+		"created_by":    iv.CreatedBy,
+		"signer":        iv.CreatedBy,
+		"prev_hash":     base64.StdEncoding.EncodeToString(iv.PrevHash),
+		"signature":     base64.StdEncoding.EncodeToString(iv.Signature),
 	}}
 }
