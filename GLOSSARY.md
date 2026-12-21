@@ -73,7 +73,7 @@ _Avoid_: Backup file
 **Account** 的非對稱金鑰對。公鑰存於 **OpenBao**，私鑰以 **Account Unlock Key** 加密後存放。
 
 **Vault Key**:
-加密某個 **Vault** 內容的對稱金鑰。每位成員各有一份以其 **Account Key Pair** 公鑰包裝的副本，即使目前只有一位成員。
+加密某個 **Vault** 內容的對稱金鑰。每位 **Member** 各有一份以其 **Account Key Pair** 公鑰包裝的副本，即使目前只有一位。輪替時舊的 **Vault Key** 以新的加密後留在 `key_history`，新 **Member** 因此讀得到全部歷史。
 
 **Signing Key**:
 **Account** 專用的簽章金鑰對，與 **Account Key Pair** 分開。私鑰跟 **Account Key Pair** 的私鑰一起加密存放，公鑰存於 **OpenBao**。所有寫入都要用它簽章。
@@ -86,7 +86,7 @@ _Avoid_: Re-key（復原也會換 **Secret Key**，但不換金鑰）
 帶有 **Signing Key** 簽章的儲存紀錄（**Account**、**Vault**、**Version**、刪除標記）。**OpenBao** 外掛拒絕沒有有效簽章的寫入，**CLI** 讀取時再驗一次，不信任伺服器。
 
 **Seen-state**:
-**CLI** 在本機記錄的「每筆紀錄見過的最高版本與雜湊」，用來發現伺服器回滾或對不同裝置呈現不同內容。新裝置沒有 **Seen-state**，第一次讀取只能信任伺服器。
+**CLI** 在本機記錄的「每筆紀錄見過的最高版本與雜湊」，用來發現伺服器回滾或對不同裝置呈現不同內容，也保存已核對過的 **Fingerprint** 釘選。新裝置沒有 **Seen-state**，第一次讀取只能信任伺服器，也沒有任何釘選。
 
 ### 存取
 
@@ -97,3 +97,25 @@ _Avoid_: Sign in, authenticate
 **Unlock**:
 **CLI** 在本地用 **Master Password** 與 **Secret Key** 導出金鑰並解開 **Account Key Pair**。與 **Login** 是兩件獨立的事。
 _Avoid_: Decrypt session, login
+
+### 共享
+
+**Member**:
+**Vault** 成員名單中的一位 **Account**。名單由 owner 簽章，每位 **Member** 有 **Role**、以其公鑰包裝的 **Vault Key**，以及其兩把公鑰。被移除者留在 `former_members`，只用來驗證他在被移除前寫的 **Version**。
+_Avoid_: User, collaborator
+
+**Role**:
+**Member** 在 **Vault** 內的權限：`owner`（管理名單、改角色、刪除 **Vault**、讀寫）、`writer`（讀寫 **Item**）、`reader`（只讀）。每個 **Vault** 只有一位 owner。**reader** 的唯讀是外掛與客戶端的政策保證，不是密碼學保證。
+_Avoid_: Permission, access level
+
+**Fingerprint**:
+**Account** 兩把公鑰的短摘要（`SHA-256("osv/fingerprint/v1" ‖ public_key ‖ signing_public_key)` 的前 160 bit，8 組 5 個 base32 字元），供人在伺服器以外的管道核對。核對後釘選在本機。
+_Avoid_: Hash, key ID
+
+**Share Code**:
+`osv account share-code` 輸出的字串，內含版本字首、entity ID、兩把公鑰與校驗碼，由本人交給 owner 以便邀請。接收方一律重新計算 **Fingerprint**，不信任字串裡附的。
+_Avoid_: Invite code, public key
+
+**Invitation**:
+owner 把某人加入名單後，對方在 `osv invitations` 看到的待接受 **Vault**。對方核對 owner 的 **Fingerprint** 並接受之前，不解密也不顯示內容。
+_Avoid_: Request, join request
