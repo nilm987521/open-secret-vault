@@ -101,7 +101,7 @@ _Avoid_: Decrypt session, login
 ### 共享
 
 **Member**:
-**Vault** 成員名單中的一位 **Account**。名單由 owner 簽章，每位 **Member** 有 **Role**、以其公鑰包裝的 **Vault Key**，以及其兩把公鑰。被移除者留在 `former_members`，只用來驗證他在被移除前寫的 **Version**。
+**Vault** 成員名單中的一位 **Account**。名單由 owner 簽章，每位 **Member** 有 **Role**、以其公鑰包裝的 **Vault Key**，以及其兩把公鑰。被移除者留在 `former_members`，只用來驗證他在被移除前寫的 **Version**；成員換掉簽章公鑰（**Rekey**）時，舊的簽章公鑰也記在這裡。
 _Avoid_: User, collaborator
 
 **Role**:
@@ -123,3 +123,6 @@ _Avoid_: Invite code, public key
 **Invitation**:
 owner 把某人加入名單後，對方在 `osv invitations` 看到的待接受 **Vault**。對方核對 owner 的 **Fingerprint** 並接受之前，不解密也不顯示內容。
 _Avoid_: Request, join request
+
+**Rekey**:
+owner 重新認可一位輪替過帳號金鑰的 **Member**（`osv member rekey`）：核對他新的 **Fingerprint**，把名單裡他的公鑰換成新的、用新公鑰重新包裝 **Vault Key**、舊簽章公鑰記進 `former_members`。認可之前他讀得到、寫不了。

@@ -4,7 +4,7 @@
 
 **零知識**：所有加解密都在 `osv` 內完成，OpenBao 只保存密文與簽章。拿到整個儲存內容、甚至控制伺服器的人，沒有 **Master Password** 加 **Secret Key** 也讀不到資料，並且偽造、回滾或隱藏資料都會被 `osv` 發現。
 
-> 狀態：v1 為單一使用者。**Vault Key** 已經包裝給帳號公鑰，日後可加入共享。尚未經過獨立的第三方安全審查，內部審查報告在 `.scratch/security-review-1/report.md`。
+> 狀態：支援單一使用者與多人共享 **Vault**（owner、writer、reader）。尚未經過獨立的第三方安全審查，內部審查報告在 `.scratch/security-review-1/report.md`。
 
 ## 運作方式
 
@@ -12,6 +12,7 @@
 - **金鑰階層。** Master Password（NFKC 正規化）加 Secret Key → Argon2id 與 HKDF → 解開帳號金鑰（X25519 與 Ed25519）。**Vault Key** 以 HPKE 包裝給帳號公鑰，每個 **Item** 版本有自己的 Item Key，加密一律用 XChaCha20-Poly1305。
 - **所有寫入都簽章。** 外掛驗證簽章才接受；`osv` 讀取時再驗一次，Item 的版本以雜湊鏈相連，本機的 Seen-state 負責發現回滾與分叉。
 - **歷史保留。** 刪除只是新增一個刪除標記，舊版本仍可讀。
+- **共享靠指紋，不靠伺服器。** 成員的公鑰要在電話或當面核對 **Fingerprint** 後才信任並釘在本機，名單由 owner 簽章；伺服器掉包公鑰、塞假 **Vault**、藏起移除紀錄都會被發現。詳見 [ADR-0005](docs/adr/0005-sharing-trust-model.md)。
 - **復原與輪替。** 忘記密碼可以用 Recovery Code 復原；懷疑金鑰外洩時 `osv rotate` 換掉所有金鑰並重新加密。
 
 詞彙見 [GLOSSARY.md](GLOSSARY.md)，設計決定見 [docs/adr](docs/adr)，防得住與防不住的事見 [docs/threat-model.md](docs/threat-model.md)。
@@ -61,6 +62,31 @@ cd .. && dev/down.sh
 
 **Emergency Kit 與 Recovery Code 要印出來或移到離線處，然後刪掉檔案，而且分開存放**：拿到 Recovery Code 的人不需要密碼就能解鎖。
 
+### 共享 Vault
+
+每一步的 **Fingerprint** 都要用伺服器以外的管道（電話、當面）告訴對方，並由收的人**自己輸入**；單純按「是」不算核對。
+
+```sh
+# bob：印出自己的 Share Code 與 Fingerprint；Share Code 交給 owner，Fingerprint 另外唸給 owner
+osv account share-code
+
+# alice（owner）：邀請 bob 為 writer（或 reader）。輸入 bob 唸給你的 Fingerprint
+osv member add team <bob 的 Share Code> --role writer
+
+# bob：看到邀請，輸入 alice 唸給你的 Fingerprint 才會接受；之後 team 就在 vault list 裡
+osv invitations
+osv invitations accept <vault-id>
+
+# alice：看成員、移除成員。移除不強制輪替，所以之後要輪替 Vault Key，否則每次都會提醒
+osv member list team
+osv member remove team <成員>
+osv vault rotate-key team
+```
+
+成員自己 `osv rotate` 之後 **Fingerprint** 會變：他在 `osv status` 看得到等待中的 **Vault**，並把新的 Share Code 與 **Fingerprint** 交給 owner，owner 執行 `osv member rekey team <新 Share Code>`，成員再 `osv rotate --resume`。等待期間他讀得到、寫不了。owner 自己輪替則是成員要重新核對 owner 的新 **Fingerprint** 並 `invitations accept`。
+
+限制：每個 **Vault** 最多 20 位成員，每人最多建立 100 個、加入 100 個；成員不能自行退出，只能由 owner 移除；新成員看得到全部歷史。移除成員之後、輪替 **Vault Key** 之前，被移除者與惡意伺服器串通仍可能偽造新版本，見[威脅模型](docs/threat-model.md)。
+
 ### 常用指令
 
 | 指令 | 用途 |
@@ -72,7 +98,11 @@ cd .. && dev/down.sh
 | `import csv` | 匯入 1Password、Chrome、Bitwarden 等的 CSV（`--dry-run` 先預覽） |
 | `passwd` | 換 Master Password |
 | `recover` | 忘記密碼或遺失 Secret Key 時用 Recovery Code 復原 |
-| `rotate` | 輪替所有金鑰（可用 `--resume` 接續中斷的輪替） |
+| `rotate` | 輪替所有金鑰（可用 `--resume` 接續中斷的輪替；共享的 Vault 要等 owner `member rekey`） |
+| `account share-code` | 印出自己的 Share Code 與 Fingerprint |
+| `member add/list/remove/rekey` | 邀請、列出、移除、重新認可成員 |
+| `invitations [accept]` | 列出與接受別人的邀請 |
+| `vault rotate-key` | 輪替單一 Vault 的 Vault Key（移除成員之後） |
 | `verify` | 驗證每個版本的簽章與雜湊鏈 |
 
 完整說明用 `osv --help` 與 `osv <指令> --help`。
@@ -103,7 +133,8 @@ cd .. && dev/down.sh
 (cd plugin && go vet ./... && go test -race ./...)
 (cd cli && cargo clippy --all-targets && cargo test)
 dev/e2e.sh        # 在真實的 OpenBao 上跑完整流程，包含攻擊情境
-dev/e2e-oidc.sh   # 以 Dex 代替 Google 測試 OIDC 登入
+dev/e2e-sharing.sh # 四位使用者加一個惡意伺服器（改寫回應的代理）：共享與攻擊情境
+dev/e2e-oidc.sh   # 以 Dex 代替 Google 測試 OIDC 登入（兩個身分）
 ```
 
 端到端腳本會啟動並清除自己的容器，並使用暫時的 keyring 項目，不會動到你真正的帳號。

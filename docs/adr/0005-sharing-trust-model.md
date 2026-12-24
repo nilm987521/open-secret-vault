@@ -16,6 +16,8 @@
 - 每個 **Version** 的簽章訊息帶 `vault_version`。客戶端接受簽章者在當前名單是 writer 以上，或在 `former_members` 且 `vault_version` 小於他被移除的版本；外掛只檢查寫入者目前是 writer 以上、且 `vault_version` 不超過目前版本。
 - 新成員拿得到 **Vault Key** 與 `key_history`，看得到全部歷史（包括邀請之前）。要限制就另建 **Vault** 並複製需要的 **Item**。
 - 殘餘風險：被移除者若與惡意伺服器串通，可用舊 **Vault Key** 加密、舊簽章金鑰簽，並謊報舊的 `vault_version`，偽造看起來合法的新版本。只有輪替 **Vault Key**（`osv vault rotate-key`）能擋住；在那之前只靠提醒。
-- 非 owner 成員執行 `osv rotate` 後指紋改變，依本 ADR 必須重新核對，所以要由 owner 執行 `osv member rekey`；輪替在共享 **Vault** 上不是一次完成。
+- 非 owner 成員執行 `osv rotate` 後指紋改變，依本 ADR 必須重新核對，所以要由 owner 執行 `osv member rekey`；輪替在共享 **Vault** 上不是一次完成。等待期間成員讀得到（舊私鑰還在）、寫不了（用新金鑰簽的版本別人驗證不過）。owner 自己輪替時，成員看到的是 owner 的 **Pin** 變了，要重新核對新的 **Fingerprint** 再 `invitations accept`。
+- 簽章公鑰被換掉時（rekey、owner 輪替），舊的簽章公鑰也記進 `former_members`（`removed_at` 是新的 **Vault** 版本），否則舊金鑰簽的歷史版本會驗證不過。外掛因此接受「仍在名單、但簽章公鑰改變」的成員附帶這樣的紀錄，且只接受這一種。代價：外洩的舊簽章金鑰與惡意伺服器串通，風險與被移除者相同，同樣只有輪替 **Vault Key** 能擋住。
+- 客戶端另外有一條異常規則：`rotation_pending` 為 false、本帳號不在輪替中，最新版本卻只能用舊 **Vault Key** 解開，視為被移除者的偽造而拒絕。這讓輪替 **Vault Key** 之後的偽造被擋下，而不只是被提醒。
 - 成員這一階段不能自行退出：名單是 owner 簽的，讓外掛接受沒有 owner 簽章的名單變更，會讓被盜的 token 能把受害者踢出自己的 **Vault**（審查 F3 的同類問題）。
 - 資料格式升為 schema v3，不做遷移（尚無真實使用者）。
