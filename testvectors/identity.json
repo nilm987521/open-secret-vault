@@ -1,0 +1,20 @@
+[
+  {
+    "entity": "entity-1111",
+    "fingerprint": "QIA3-IVR6-4NNM-7LYU-GORE-DYEG-XHS4-KTZN",
+    "fingerprint_hex": "8201b4563ee35acfaf1433a241e086b9e5c54f2d",
+    "name": "short_entity",
+    "public_key_hex": "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66",
+    "share_code": "OSVS1-BNSW45DJ-OR4S2MJR-GEY5RHR3-VV4UG7N6-3H4EGQMD-AT2GB7YF-Y77ID7SK-SV32QBGL-SNT76ZWS-5OMTWYYU-GUUOODON-Y7VZZIQQ-CDOXNG7J-KJIMFRN2-X6WRLVCY-4IP63PQR",
+    "signing_public_key_hex": "d2eb993b63143528e70dcdc7eb9ca21010dd769be95250c2c5babfad15d458e2"
+  },
+  {
+    "entity": "0d2b4c4e-6a0e-4a52-9f0a-8e5f8f6b1c11",
+    "fingerprint": "DS6N-WWEY-E56W-GY7V-HIV6-QWXZ-NGUU-MZXE",
+    "fingerprint_hex": "1cbcdb5898277d6363f53a2be85af969a94666e4",
+    "name": "uuid_entity",
+    "public_key_hex": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+    "share_code": "OSVS1-EQYGIMTC-GRRTIZJN-GZQTAZJN-GRQTKMRN-HFTDAYJN-HBSTKZRY-MY3GEMLD-GEYTLADS-2Y3FRAGR-V3VDFGW7-SEQTQOCR-5UQ2FDR3-OXUWLUGS-ZULGEVCP-2CM4ZVD5-PCJ572PM-ERAU5SYN-TNKCAIZK-VUYNSHCG-LPRTZPTF-YTEDFJPL",
+    "signing_public_key_hex": "4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4"
+  }
+]

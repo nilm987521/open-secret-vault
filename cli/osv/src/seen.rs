@@ -17,8 +17,44 @@ pub struct Mark {
     pub deleted: bool,
 }
 
+/// 使用者在伺服器以外的管道核對過的成員公鑰（見 ADR-0005）。與上面「見過的版本」不同，
+/// 這是使用者的信任決定，不是對伺服器的觀察：`osv state reset` 不會清掉它。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pin {
+    #[serde(with = "hex_bytes")]
+    pub public_key: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub signing_public_key: [u8; 32],
+}
+
+mod hex_bytes {
+    use data_encoding::HEXLOWER;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(b: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&HEXLOWER.encode(b))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let s = String::deserialize(d)?;
+        let v = HEXLOWER.decode(s.as_bytes()).map_err(serde::de::Error::custom)?;
+        v.try_into().map_err(|_| serde::de::Error::custom("expected 32 bytes"))
+    }
+}
+
+/// 把某個 entity 目前收到的公鑰與本機的釘選比對。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinStatus {
+    /// 這個 entity 從沒核對過（新裝置也是這樣）。
+    Unpinned,
+    Matches,
+    /// 公鑰與核對時不同：可能是對方輪替了金鑰，也可能是被掉包。必須重新核對。
+    Changed(Pin),
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Data {
+    /// 鍵為 entity ID。
+    #[serde(default)]
+    pins: BTreeMap<String, Pin>,
     #[serde(default)]
     account: Option<Mark>,
     #[serde(default)]
@@ -32,6 +68,9 @@ pub struct SeenState {
     path: Option<PathBuf>,
     data: Data,
     dirty: bool,
+    /// 這個行程對釘選做的變更（`None` 是移除）。存檔時套用在磁碟內容之上，不整份覆蓋，
+    /// 所以同時執行的另一個 `osv` 加的釘選不會被洗掉。
+    pin_changes: BTreeMap<String, Option<Pin>>,
     /// reset 與 forget 之後，寫入時以記憶體內容為準，而不是與磁碟合併（否則會被磁碟上的舊值救回來）。
     overwrite: bool,
 }
@@ -60,12 +99,12 @@ fn check(seen: Option<&Mark>, what: &str, version: u64, hash: &[u8; 32], latest:
 impl SeenState {
     /// 不落地的狀態（測試與 `OSV_TOKEN` 以外的一次性使用）。
     pub fn in_memory() -> Self {
-        Self { path: None, data: Data::default(), dirty: false, overwrite: false }
+        Self { path: None, data: Data::default(), dirty: false, pin_changes: BTreeMap::new(), overwrite: false }
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
         let data = Self::read(&path)?;
-        Ok(Self { path: Some(path), data, dirty: false, overwrite: false })
+        Ok(Self { path: Some(path), data, dirty: false, pin_changes: BTreeMap::new(), overwrite: false })
     }
 
     fn read(path: &Path) -> Result<Data> {
@@ -104,6 +143,34 @@ impl SeenState {
         Ok(())
     }
 
+    // ---- 釘選 ----
+
+    pub fn pin_status(&self, entity: &str, public_key: &[u8; 32], signing_public_key: &[u8; 32]) -> PinStatus {
+        match self.data.pins.get(entity) {
+            None => PinStatus::Unpinned,
+            Some(p) if p.public_key == *public_key && p.signing_public_key == *signing_public_key => PinStatus::Matches,
+            Some(p) => PinStatus::Changed(p.clone()),
+        }
+    }
+
+    pub fn pinned(&self, entity: &str) -> Option<&Pin> {
+        self.data.pins.get(entity)
+    }
+
+    /// 使用者核對過這組公鑰之後才呼叫。已有不同的釘選時會取代它（重新核對）。
+    pub fn pin(&mut self, entity: &str, public_key: [u8; 32], signing_public_key: [u8; 32]) {
+        let p = Pin { public_key, signing_public_key };
+        self.data.pins.insert(entity.into(), p.clone());
+        self.pin_changes.insert(entity.into(), Some(p));
+        self.dirty = true;
+    }
+
+    pub fn unpin(&mut self, entity: &str) {
+        self.data.pins.remove(entity);
+        self.pin_changes.insert(entity.into(), None);
+        self.dirty = true;
+    }
+
     // ---- 查詢（用來發現被隱藏的紀錄）----
 
     pub fn known_vaults(&self) -> Vec<String> {
@@ -126,11 +193,11 @@ impl SeenState {
         self.overwrite = true;
     }
 
-    /// 清除全部（`vault` 為 `None`）或某個 Vault 的紀錄。用於使用者合法還原伺服器之後。
+    /// 清除全部（`vault` 為 `None`）或某個 Vault 的紀錄。用於使用者合法還原伺服器之後。釘選不受影響。
     pub fn reset(&mut self, vault: Option<&str>) {
         match vault {
             Some(v) => self.forget_vault(v),
-            None => self.data = Data::default(),
+            None => self.data = Data { pins: std::mem::take(&mut self.data.pins), ..Data::default() },
         }
         self.dirty = true;
         self.overwrite = true;
@@ -150,13 +217,25 @@ impl SeenState {
         // SAFETY: 對自己開啟的檔案描述符加建議性鎖；結束時隨 `lock` 關閉而釋放。
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
 
-        let merged = if self.overwrite { self.data.clone() } else { merge(Self::read(&path)?, &self.data) };
+        let mut merged = if self.overwrite {
+            // 版本標記以記憶體為準（reset 要真的清掉），釘選仍以磁碟為底。
+            Data { pins: Self::read(&path)?.pins, ..self.data.clone() }
+        } else {
+            merge(Self::read(&path)?, &self.data)
+        };
+        for (entity, change) in &self.pin_changes {
+            match change {
+                Some(p) => merged.pins.insert(entity.clone(), p.clone()),
+                None => merged.pins.remove(entity),
+            };
+        }
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
         f.write_all(serde_json::to_string_pretty(&merged)?.as_bytes())?;
         f.sync_all()?;
         fs::rename(&tmp, &path)?;
         self.data = merged;
+        self.pin_changes.clear();
         self.dirty = false;
         self.overwrite = false;
         Ok(())
@@ -276,6 +355,94 @@ mod tests {
         s.reset(None);
         s.save().unwrap();
         assert!(SeenState::load(path_for(dir.path(), "a|osv")).unwrap().known_vaults().is_empty());
+    }
+
+    const PK: [u8; 32] = [1; 32];
+    const SPK: [u8; 32] = [2; 32];
+
+    #[test]
+    fn a_swapped_key_is_detected_and_repinning_replaces_it() {
+        let mut s = SeenState::in_memory();
+        assert_eq!(s.pin_status("ent", &PK, &SPK), PinStatus::Unpinned);
+        s.pin("ent", PK, SPK);
+        assert_eq!(s.pin_status("ent", &PK, &SPK), PinStatus::Matches);
+        // 兩把公鑰任何一把被換掉都算變動
+        assert!(matches!(s.pin_status("ent", &[9; 32], &SPK), PinStatus::Changed(p) if p.public_key == PK));
+        assert!(matches!(s.pin_status("ent", &PK, &[9; 32]), PinStatus::Changed(_)));
+        // 釘選是對 entity 的，別人的不受影響
+        assert_eq!(s.pin_status("other", &PK, &SPK), PinStatus::Unpinned);
+        s.pin("ent", [9; 32], SPK);
+        assert_eq!(s.pin_status("ent", &[9; 32], &SPK), PinStatus::Matches);
+        assert!(matches!(s.pin_status("ent", &PK, &SPK), PinStatus::Changed(_)));
+        s.unpin("ent");
+        assert_eq!(s.pin_status("ent", &[9; 32], &SPK), PinStatus::Unpinned);
+    }
+
+    #[test]
+    fn pins_persist_but_a_new_device_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_for(dir.path(), "http://x|osv");
+        let mut a = SeenState::load(path.clone()).unwrap();
+        a.pin("ent", PK, SPK);
+        a.save().unwrap();
+        let again = SeenState::load(path.clone()).unwrap();
+        assert_eq!(again.pin_status("ent", &PK, &SPK), PinStatus::Matches);
+        assert_eq!(again.pinned("ent"), Some(&Pin { public_key: PK, signing_public_key: SPK }));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // 另一台裝置（另一個資料目錄）、或同一台的另一個 profile：沒有釘選，也不會有人替你釘。
+        let other_device = tempfile::tempdir().unwrap();
+        let fresh = SeenState::load(path_for(other_device.path(), "http://x|osv")).unwrap();
+        assert_eq!(fresh.pin_status("ent", &PK, &SPK), PinStatus::Unpinned);
+        let other_profile = SeenState::load(path_for(dir.path(), "http://y|osv")).unwrap();
+        assert_eq!(other_profile.pin_status("ent", &PK, &SPK), PinStatus::Unpinned);
+    }
+
+    #[test]
+    fn resetting_what_was_seen_does_not_forget_who_was_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_for(dir.path(), "a|osv");
+        let mut s = SeenState::load(path.clone()).unwrap();
+        s.pin("ent", PK, SPK);
+        s.observe_item("v", "i", 5, &h(5), false, true).unwrap();
+        s.save().unwrap();
+        for vault in [Some("v"), None] {
+            let mut s = SeenState::load(path.clone()).unwrap();
+            s.reset(vault);
+            s.save().unwrap();
+            let s = SeenState::load(path.clone()).unwrap();
+            assert_eq!(s.pin_status("ent", &PK, &SPK), PinStatus::Matches, "reset({vault:?}) must keep pins");
+        }
+        assert!(SeenState::load(path).unwrap().known_live_items("v").is_empty());
+    }
+
+    #[test]
+    fn concurrent_processes_do_not_lose_each_others_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_for(dir.path(), "a|osv");
+        let mut seed = SeenState::load(path.clone()).unwrap();
+        seed.pin("old", PK, SPK);
+        seed.save().unwrap();
+        let mut a = SeenState::load(path.clone()).unwrap();
+        let mut b = SeenState::load(path.clone()).unwrap();
+        a.pin("from-a", [3; 32], SPK);
+        a.unpin("old");
+        b.pin("from-b", [4; 32], SPK);
+        b.observe_item("v", "i", 1, &h(1), false, true).unwrap();
+        a.save().unwrap();
+        b.save().unwrap(); // b 當初載入時還有 old：不能把它救回來
+        let c = SeenState::load(path).unwrap();
+        assert_eq!(c.pin_status("from-a", &[3; 32], &SPK), PinStatus::Matches);
+        assert_eq!(c.pin_status("from-b", &[4; 32], &SPK), PinStatus::Matches);
+        assert_eq!(c.pin_status("old", &PK, &SPK), PinStatus::Unpinned);
+    }
+
+    #[test]
+    fn corrupt_pin_is_reported_not_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_for(dir.path(), "a|osv");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"pins":{"e":{"public_key":"abcd","signing_public_key":"00"}}}"#).unwrap();
+        assert!(SeenState::load(path).is_err());
     }
 
     #[test]

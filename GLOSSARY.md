@@ -109,8 +109,12 @@ _Avoid_: User, collaborator
 _Avoid_: Permission, access level
 
 **Fingerprint**:
-**Account** 兩把公鑰的短摘要（`SHA-256("osv/fingerprint/v1" ‖ public_key ‖ signing_public_key)` 的前 160 bit，8 組 5 個 base32 字元），供人在伺服器以外的管道核對。核對後釘選在本機。
+**Account** 兩把公鑰的短摘要（`SHA-256("osv/fingerprint/v1" ‖ public_key ‖ signing_public_key)` 的前 160 bit，8 組 4 個 base32 字元），供人在伺服器以外的管道核對。核對後釘選在本機。
 _Avoid_: Hash, key ID
+
+**Pin**:
+使用者核對過 **Fingerprint** 之後，本機記下的「這個 entity 的公鑰是這兩把」，存在 **Seen-state** 的檔案裡。之後同一個 entity 的公鑰變了就警告並要求重新核對。它是使用者的信任決定，`osv state reset` 不會清掉；新裝置沒有任何 Pin。
+_Avoid_: Trust, whitelist
 
 **Share Code**:
 `osv account share-code` 輸出的字串，內含版本字首、entity ID、兩把公鑰與校驗碼，由本人交給 owner 以便邀請。接收方一律重新計算 **Fingerprint**，不信任字串裡附的。

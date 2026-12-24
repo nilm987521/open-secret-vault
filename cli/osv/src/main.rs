@@ -32,6 +32,13 @@ enum StateCmd {
 }
 
 #[derive(Subcommand)]
+enum AccountCmd {
+    /// 印出自己的 Share Code 與 Fingerprint。把 Share Code 交給 Vault 的 owner；
+    /// 另外用電話、當面等「不經過這台伺服器」的管道，把 Fingerprint 唸給對方核對
+    ShareCode,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// 註冊 Account：產生 Secret Key 與 Recovery Code，並輸出 Emergency Kit
     Register {
@@ -125,6 +132,11 @@ enum Cmd {
     Import {
         #[command(subcommand)]
         cmd: ImportCmd,
+    },
+    /// 帳號的共享資訊
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
     },
     /// 管理 Vault
     Vault {
@@ -296,6 +308,17 @@ fn main() -> Result<()> {
             import_csv(&cfg, &socket, &file, &vault, kind.as_deref(), &tags, &maps, dry_run, allow_duplicates)
         }
         Cmd::Vault { cmd } => vault_cmd(&cfg, &socket, cmd),
+        Cmd::Account { cmd: AccountCmd::ShareCode } => {
+            let sc = open_session(&cfg, &socket)?.share_code()?;
+            println!("Share Code:");
+            println!("  {}", sc.encode());
+            println!("Fingerprint:");
+            println!("  {}", crypto::identity::format_fingerprint(&sc.fingerprint()));
+            println!();
+            println!("Send the Share Code to the owner of the vault. Then read the Fingerprint to them over a different channel");
+            println!("(in person or by phone, not through the same server) so they can confirm the Share Code is really yours.");
+            Ok(())
+        }
         Cmd::Verify { vault } => {
             let s = open_session(&cfg, &socket)?;
             let vaults = match vault {

@@ -10,7 +10,7 @@
 ## 設計要點
 
 - 信任根是指紋比對與本機釘選（釘選與 Seen-state 放一起）。邀請雙向核對：owner 核對被邀請者，被邀請者接受前核對 owner。
-- 指紋：`SHA-256("osv/fingerprint/v1" ‖ public_key ‖ signing_public_key)` 前 160 bit，顯示為 8 組、每組 5 個 base32 字元。
+- 指紋：`SHA-256("osv/fingerprint/v1" ‖ public_key ‖ signing_public_key)` 前 160 bit，顯示為 8 組、每組 4 個 base32 字元（160 bit 剛好 32 字元，無填充）。
 - Share Code：版本字首、entity ID、兩把公鑰、校驗碼的 base32 字串。接收方一律重新計算指紋，不信任字串內附的。
 - 名單整份放在 owner 簽章的 Vault 紀錄：每位成員 `role`、`wrapped_vault_key`、`public_key`、`signing_public_key`；另有 `former_members`（簽章公鑰加被移除時的 Vault 版本）與 `rotation_pending`。所有成員變更都走 `vaults/<id>` 的 PUT，由 owner 簽新名單並帶 `expected_version`。
 - Role：`owner`、`writer`、`reader`，每個 Vault 單一 owner。reader 的唯讀是外掛加客戶端的政策保證。

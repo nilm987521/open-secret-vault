@@ -137,4 +137,20 @@ fn main() {
         "envelope_hex": "", "deleted": true, "signer": ent, "record_hash_hex": hex::encode(sign::record_hash(&m2)),
     }));
     fs::write(format!("{dir}/signing.json"), serde_json::to_string_pretty(&sig_cases).unwrap() + "\n").unwrap();
+
+    // 身分向量：Fingerprint 與 Share Code 都只由公鑰決定，格式固定後任何實作都要算出同樣的字串。
+    let mut id_cases = vec![];
+    for (name, seed, entity) in [("short_entity", 0x10u8, "entity-1111"), ("uuid_entity", 0x20u8, "0d2b4c4e-6a0e-4a52-9f0a-8e5f8f6b1c11")] {
+        let xpk = crypto::wrap::PrivateKey::from_bytes(&core::array::from_fn::<u8, 32, _>(|i| seed + i as u8)).unwrap().public_key();
+        let spk = SigningKey::from_seed(&core::array::from_fn::<u8, 32, _>(|i| seed.wrapping_add(0x80) + i as u8)).unwrap().verifying_key();
+        let sc = crypto::identity::ShareCode::new(entity, &xpk, &spk).unwrap();
+        id_cases.push(serde_json::json!({
+            "name": name, "entity": entity,
+            "public_key_hex": hex::encode(xpk.to_bytes()), "signing_public_key_hex": hex::encode(spk.to_bytes()),
+            "fingerprint_hex": hex::encode(sc.fingerprint()),
+            "fingerprint": crypto::identity::format_fingerprint(&sc.fingerprint()),
+            "share_code": sc.encode(),
+        }));
+    }
+    fs::write(format!("{dir}/identity.json"), serde_json::to_string_pretty(&id_cases).unwrap() + "\n").unwrap();
 }

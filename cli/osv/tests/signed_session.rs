@@ -216,6 +216,18 @@ fn honest_server_roundtrip_and_verify() {
 
 /// F2：伺服器把最新版本換成舊的（舊密碼），見過較新版本的裝置必須發現。
 #[test]
+fn my_share_code_carries_my_entity_and_current_public_keys() {
+    let (r, s, _) = setup();
+    let sc = s.share_code().unwrap();
+    assert_eq!(sc.entity, s.entity_id());
+    assert_eq!(sc.public_key, r.keys().public_key().to_bytes());
+    assert_eq!(sc.signing_public_key, r.keys().verifying_key().to_bytes());
+    // 往返之後，接收方算出的指紋與我自己看到的一樣
+    let received = crypto::identity::ShareCode::parse(&sc.encode()).unwrap();
+    assert_eq!(received.fingerprint(), sc.fingerprint());
+}
+
+#[test]
 fn rollback_is_detected_by_a_device_that_saw_the_newer_version() {
     let (r, s, v) = setup();
     let id = s.create_item(&v, &item("db", "old-password")).unwrap();

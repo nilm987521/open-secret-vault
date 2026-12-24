@@ -2,6 +2,7 @@
 
 pub mod aead;
 pub mod codes;
+pub mod identity;
 pub mod kdf;
 pub mod sign;
 pub mod wrap;

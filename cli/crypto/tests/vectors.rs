@@ -102,3 +102,18 @@ fn signing_vectors() {
         }
     }
 }
+
+#[test]
+fn identity_vectors() {
+    use crypto::{identity::{self, ShareCode}, sign::VerifyingKey, wrap::PublicKey};
+    for c in load("identity.json") {
+        let name = c["name"].as_str().unwrap();
+        let (pk, spk) = (h(&c, "public_key_hex"), h(&c, "signing_public_key_hex"));
+        let fp = identity::fingerprint(&pk.clone().try_into().unwrap(), &spk.clone().try_into().unwrap());
+        assert_eq!(fp.to_vec(), h(&c, "fingerprint_hex"), "{name}");
+        assert_eq!(identity::format_fingerprint(&fp), c["fingerprint"].as_str().unwrap(), "{name}");
+        let sc = ShareCode::new(c["entity"].as_str().unwrap(), &PublicKey::from_bytes(&pk).unwrap(), &VerifyingKey::from_bytes(&spk).unwrap()).unwrap();
+        assert_eq!(sc.encode(), c["share_code"].as_str().unwrap(), "{name}");
+        assert_eq!(ShareCode::parse(c["share_code"].as_str().unwrap()).unwrap(), sc, "{name}");
+    }
+}

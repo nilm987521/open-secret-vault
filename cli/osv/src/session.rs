@@ -69,6 +69,11 @@ impl Session {
         &self.entity
     }
 
+    /// 自己的 Share Code：entity ID 與目前的兩把公鑰。交給 owner 讓對方邀請自己。
+    pub fn share_code(&self) -> Result<crypto::identity::ShareCode> {
+        Ok(crypto::identity::ShareCode::new(&self.entity, &self.keys.public_key(), &self.keys.verifying_key())?)
+    }
+
     pub fn api(&self) -> &Api {
         &self.api
     }
