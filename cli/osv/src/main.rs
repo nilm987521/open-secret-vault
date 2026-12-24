@@ -39,6 +39,37 @@ enum AccountCmd {
 }
 
 #[derive(Subcommand)]
+enum MemberCmd {
+    /// 邀請成員。先印出對方的 Fingerprint，要求你輸入「對方在伺服器以外的管道告訴你的」Fingerprint
+    Add {
+        /// Vault 名稱或 ID
+        vault: String,
+        /// 對方用 `osv account share-code` 給你的 Share Code
+        share_code: String,
+        /// writer 可讀寫；reader 只能讀
+        #[arg(long, value_parser = ["writer", "reader"])]
+        role: String,
+        /// 對方告訴你的 Fingerprint；省略則提示輸入
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// 列出成員、角色與各自的 Fingerprint
+    List { vault: String },
+}
+
+#[derive(Subcommand)]
+enum InvitationsCmd {
+    /// 接受邀請。要求你輸入「owner 在伺服器以外的管道告訴你的」Fingerprint；符合才信任這個 Vault
+    Accept {
+        /// 邀請列表中的 Vault ID
+        vault_id: String,
+        /// owner 告訴你的 Fingerprint；省略則提示輸入
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// 註冊 Account：產生 Secret Key 與 Recovery Code，並輸出 Emergency Kit
     Register {
@@ -132,6 +163,16 @@ enum Cmd {
     Import {
         #[command(subcommand)]
         cmd: ImportCmd,
+    },
+    /// 管理 Vault 的成員
+    Member {
+        #[command(subcommand)]
+        cmd: MemberCmd,
+    },
+    /// 列出別人邀請你加入、尚未接受的 Vault（不解密、不顯示內容）
+    Invitations {
+        #[command(subcommand)]
+        cmd: Option<InvitationsCmd>,
     },
     /// 帳號的共享資訊
     Account {
@@ -308,6 +349,8 @@ fn main() -> Result<()> {
             import_csv(&cfg, &socket, &file, &vault, kind.as_deref(), &tags, &maps, dry_run, allow_duplicates)
         }
         Cmd::Vault { cmd } => vault_cmd(&cfg, &socket, cmd),
+        Cmd::Member { cmd } => member_cmd(&cfg, &socket, cmd),
+        Cmd::Invitations { cmd } => invitations_cmd(&cfg, &socket, cmd),
         Cmd::Account { cmd: AccountCmd::ShareCode } => {
             let sc = open_session(&cfg, &socket)?.share_code()?;
             println!("Share Code:");
@@ -525,6 +568,7 @@ fn rotate(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, resume: bool,
         if keys.rotation_pending() {
             bail!("a previous rotation did not finish; run `osv rotate --resume` first");
         }
+        Session::with(Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string()), AccountKeys::from_bundle(&keys.to_bundle())?, seen_state(cfg)?)?.ensure_nothing_is_shared()?;
         let new_keys = keys.rotate()?;
         let reg = account::rotate(&keys, new_keys, &pw, KdfParams::default(), stored.version + 1)?;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
@@ -652,11 +696,88 @@ fn vault_cmd(cfg: &Config, socket: &std::path::Path, cmd: VaultCmd) -> Result<()
     let s = open_session(cfg, socket)?;
     match cmd {
         VaultCmd::List => {
-            for v in s.vaults()? {
-                println!("{}  {}", v.id, osv::term::safe(&v.meta.name));
+            let (vaults, pending) = s.scan()?;
+            for v in vaults {
+                let role = if v.is_owner() { String::new() } else { format!("  [{}]", v.role) };
+                println!("{}  {}{role}", v.id, osv::term::safe(&v.meta.name));
+            }
+            if !pending.is_empty() {
+                eprintln!("{} pending invitation(s); run `osv invitations`", pending.len());
             }
         }
         VaultCmd::Create { name } => println!("{}", s.create_vault(&name)?),
+    }
+    Ok(())
+}
+
+/// 讀一個指紋：給了 `--fingerprint` 就用它，否則提示並從標準輸入讀一行。
+/// 刻意不是「是／否」：要求使用者輸入對方告訴他的指紋，而不是對螢幕上的指紋按確定。
+fn ask_fingerprint(given: Option<String>, prompt: &str) -> Result<String> {
+    match given {
+        Some(f) => Ok(f),
+        None => {
+            eprint!("{prompt}");
+            Ok(read_line_stdin()?.to_string())
+        }
+    }
+}
+
+fn fp(f: &[u8; 20]) -> String {
+    crypto::identity::format_fingerprint(f)
+}
+
+fn member_cmd(cfg: &Config, socket: &std::path::Path, cmd: MemberCmd) -> Result<()> {
+    let s = open_session(cfg, socket)?;
+    match cmd {
+        MemberCmd::Add { vault, share_code, role, fingerprint } => {
+            let v = s.resolve_vault(&vault)?;
+            let sc = crypto::identity::ShareCode::parse(&share_code).context("that is not a valid Share Code (was it copied completely?)")?;
+            println!("Inviting {} as {role} to {:?}.", sc.entity, osv::term::safe(&v.meta.name));
+            println!("Ask them to read their Fingerprint to you in person or by phone (they get it from `osv account share-code`), not through this server.");
+            let typed = ask_fingerprint(fingerprint, "Fingerprint they told you: ")?;
+            let version = s.add_member(&v, &share_code, &typed, &role)?;
+            println!("Added {} as {role}; the vault is now at version {version}.", sc.entity);
+            println!("Tell them to run `osv invitations`. They will be asked to check YOUR fingerprint: {}", fp(&s.share_code()?.fingerprint()));
+        }
+        MemberCmd::List { vault } => {
+            let v = s.resolve_vault(&vault)?;
+            for m in s.members(&v) {
+                println!("{}  {:<6}  {}{}", m.entity, m.role, fp(&m.fingerprint), if m.is_me { "  (you)" } else { "" });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn invitations_cmd(cfg: &Config, socket: &std::path::Path, cmd: Option<InvitationsCmd>) -> Result<()> {
+    let s = open_session(cfg, socket)?;
+    match cmd {
+        None => {
+            let list = s.invitations()?;
+            if list.is_empty() {
+                println!("no pending invitations");
+            }
+            for i in &list {
+                println!("{}  invited as {}  by {}", i.vault_id, i.role, i.owner);
+                println!("    owner's Fingerprint: {}", fp(&i.fingerprint()));
+                if let Some(old) = &i.previously_pinned {
+                    println!("    WARNING: you verified this owner before, but their keys are different now (you had verified {}).", fp(&crypto::identity::fingerprint(&old.public_key, &old.signing_public_key)));
+                    println!("    This could be the owner rotating their keys, or someone impersonating them. Verify again before accepting.");
+                }
+                println!("    Check it with the owner in person or by phone, then: osv invitations accept {}", i.vault_id);
+            }
+        }
+        Some(InvitationsCmd::Accept { vault_id, fingerprint }) => {
+            let inv = s.invitations()?.into_iter().find(|i| i.vault_id == vault_id).with_context(|| format!("no pending invitation for vault {vault_id}"))?;
+            println!("Vault {} owned by {}, you were invited as {}.", inv.vault_id, inv.owner, inv.role);
+            if inv.previously_pinned.is_some() {
+                println!("WARNING: this owner's keys changed since you last verified them. Only continue if they confirm it.");
+            }
+            println!("Ask the owner to read their Fingerprint to you (`osv member list`, or `osv account share-code` on their side), not through this server.");
+            let typed = ask_fingerprint(fingerprint, "Owner's Fingerprint: ")?;
+            let v = s.accept_invitation(&vault_id, &typed)?;
+            println!("Accepted. You are a {} of {:?}.", v.role, osv::term::safe(&v.meta.name));
+        }
     }
     Ok(())
 }

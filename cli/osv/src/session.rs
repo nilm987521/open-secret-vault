@@ -6,11 +6,11 @@ use crate::{
     api::{Api, ItemRecord, ItemWrite, is_conflict},
     item::{self, Item, Merge},
     keys::AccountKeys,
-    seen::SeenState,
-    vault::{self, VaultMeta},
+    seen::{PinStatus, SeenState},
+    vault::{self, SignedVault, VaultMeta},
 };
 use anyhow::{Context, Result, bail};
-use crypto::{SymmetricKey, sign};
+use crypto::{SymmetricKey, identity::{self, ShareCode}, sign};
 use std::{cell::RefCell, path::Path};
 
 pub const AGENT_KEY: &str = "account.keys";
@@ -35,6 +35,56 @@ pub struct VaultInfo {
     /// 輪替尚未搬移到這個 Vault。
     pub needs_rotation: bool,
     pub version: u64,
+    /// 我在這個 Vault 的角色。
+    pub role: String,
+    /// 驗證過的 Vault 紀錄：成員名單、被移除者與旗標。
+    pub record: SignedVault,
+}
+
+impl VaultInfo {
+    pub fn owner(&self) -> &str {
+        &self.record.signer
+    }
+    pub fn is_owner(&self) -> bool {
+        self.role == vault::ROLE_OWNER
+    }
+    pub fn can_write(&self) -> bool {
+        self.role != vault::ROLE_READER
+    }
+}
+
+/// 一個還沒被接受的邀請：別人擁有、把我加進名單的 Vault。接受之前不解密、不顯示內容。
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    pub vault_id: String,
+    pub owner: String,
+    pub owner_public_key: [u8; 32],
+    pub owner_signing_public_key: [u8; 32],
+    pub role: String,
+    pub version: u64,
+    /// 這個 owner 之前核對過，但公鑰變了：之前釘選的那一組。
+    pub previously_pinned: Option<crate::seen::Pin>,
+}
+
+impl Invitation {
+    pub fn fingerprint(&self) -> [u8; identity::FINGERPRINT_LEN] {
+        identity::fingerprint(&self.owner_public_key, &self.owner_signing_public_key)
+    }
+}
+
+/// 成員名單的一列。
+#[derive(Debug, Clone)]
+pub struct MemberView {
+    pub entity: String,
+    pub role: String,
+    pub fingerprint: [u8; identity::FINGERPRINT_LEN],
+    pub is_me: bool,
+}
+
+enum Fetched {
+    Missing,
+    Pending(Box<Invitation>),
+    Open(Box<VaultInfo>),
 }
 
 pub struct ItemInfo {
@@ -85,23 +135,66 @@ impl Session {
 
     // ---- Vault ----
 
-    fn open_vault(&self, id: &str) -> Result<Option<VaultInfo>> {
-        let Some(r) = self.api.get_vault(id)? else { return Ok(None) };
-        let o = vault::open(&self.keys, &self.entity, id, &r)?;
+    fn array32(v: &[u8], what: &str) -> Result<[u8; 32]> {
+        v.try_into().map_err(|_| anyhow::anyhow!("malformed {what} from server"))
+    }
+
+    /// 取回一個 Vault。別人擁有、而且 owner 的公鑰還沒被我核對釘選的，只回傳邀請，不解密。
+    fn fetch_vault(&self, id: &str) -> Result<Fetched> {
+        let Some(r) = self.api.get_vault(id)? else { return Ok(Fetched::Missing) };
+        let owner = r.owner(id)?;
+        let mut pin = PinStatus::Matches;
+        let mut previously = None;
+        if owner.entity != self.entity {
+            let (pk, spk) = (Self::array32(&owner.public_key, "owner key")?, Self::array32(&owner.signing_public_key, "owner key")?);
+            pin = self.seen.borrow().pin_status(&owner.entity, &pk, &spk);
+            if pin != PinStatus::Matches {
+                // 邀請也要先確認是這把 owner 金鑰簽的，否則只是伺服器亂塞的資料。
+                crypto::sign::VerifyingKey::from_bytes(&spk)
+                    .and_then(|vk| vk.verify(&r.message(id), &r.signature))
+                    .map_err(|_| anyhow::anyhow!("vault {id}: invalid signature; the server returned a vault that its claimed owner did not sign"))?;
+                if let PinStatus::Changed(p) = &pin {
+                    previously = Some(p.clone());
+                }
+                let me = r.member(&self.entity).ok_or_else(|| anyhow::anyhow!("vault {id}: you are not a member"))?;
+                return Ok(Fetched::Pending(Box::new(Invitation {
+                    vault_id: id.into(),
+                    owner: owner.entity.clone(),
+                    owner_public_key: pk,
+                    owner_signing_public_key: spk,
+                    role: me.role.clone(),
+                    version: r.version,
+                    previously_pinned: previously,
+                })));
+            }
+        }
+        let o = vault::open(&self.keys, &self.entity, id, &r, &pin)?;
         // 輪替前簽的紀錄只在輪替進行中被接受；完成後，洩漏的舊簽章金鑰不能再被用來偽造 Vault。
         if o.generation != 0 && !self.keys.rotation_pending() {
             bail!("vault {id}: signed with a retired key");
         }
         self.seen.borrow_mut().observe_vault(id, o.version, &o.hash)?;
-        Ok(Some(VaultInfo { id: id.into(), meta: o.meta, key: o.key, older: o.older, needs_rotation: o.needs_rotation, version: o.version }))
+        let role = r.member(&self.entity).map(|m| m.role.clone()).unwrap_or_default();
+        Ok(Fetched::Open(Box::new(VaultInfo { id: id.into(), meta: o.meta, key: o.key, older: o.older, needs_rotation: o.needs_rotation, version: o.version, role, record: r })))
     }
 
-    pub fn vaults(&self) -> Result<Vec<VaultInfo>> {
+    fn open_vault(&self, id: &str) -> Result<Option<VaultInfo>> {
+        match self.fetch_vault(id)? {
+            Fetched::Missing => Ok(None),
+            Fetched::Open(v) => Ok(Some(*v)),
+            Fetched::Pending(_) => bail!("vault {id} is an invitation you have not accepted yet; run `osv invitations`"),
+        }
+    }
+
+    /// 我能用的 Vault，以及還沒接受的邀請。
+    pub fn scan(&self) -> Result<(Vec<VaultInfo>, Vec<Invitation>)> {
         let listed = self.api.list_vaults()?;
-        let mut out = vec![];
+        let (mut out, mut pending) = (vec![], vec![]);
         for id in &listed {
-            if let Some(v) = self.open_vault(id)? {
-                out.push(v);
+            match self.fetch_vault(id)? {
+                Fetched::Missing => {}
+                Fetched::Open(v) => out.push(*v),
+                Fetched::Pending(i) => pending.push(*i),
             }
         }
         // 見過的 Vault 不會憑空消失（目前沒有刪除 Vault 的指令）：消失代表被藏起來，或被管理者刪除。
@@ -110,7 +203,16 @@ impl Session {
             bail!("vault(s) you have used before are missing from the server: {}. They may have been hidden or deleted. If that was intended, run `osv state reset`.", missing.join(", "));
         }
         out.sort_by_key(|v| v.meta.name.to_lowercase());
-        Ok(out)
+        pending.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
+        Ok((out, pending))
+    }
+
+    pub fn vaults(&self) -> Result<Vec<VaultInfo>> {
+        Ok(self.scan()?.0)
+    }
+
+    pub fn invitations(&self) -> Result<Vec<Invitation>> {
+        Ok(self.scan()?.1)
     }
 
     /// 依 ID 或名稱找 Vault。名稱先精確比對，再不分大小寫；有多個符合時要求改用 ID。
@@ -120,6 +222,63 @@ impl Session {
         }
         let all = self.vaults()?;
         pick(all, reference, |v| &v.meta.name, |v| &v.id, "vault")
+    }
+
+    /// 接受邀請。`typed_fingerprint` 是使用者從 owner 那裡（伺服器以外的管道）拿到、自己輸入的 Fingerprint：
+    /// 必須與這份邀請裡 owner 公鑰算出的一致，才釘選 owner 並開始信任這個 Vault。
+    pub fn accept_invitation(&self, vault_id: &str, typed_fingerprint: &str) -> Result<VaultInfo> {
+        let inv = match self.fetch_vault(vault_id)? {
+            Fetched::Pending(i) => *i,
+            Fetched::Open(_) => bail!("you have already accepted vault {vault_id}"),
+            Fetched::Missing => bail!("no invitation for vault {vault_id}"),
+        };
+        let typed = identity::parse_fingerprint(typed_fingerprint).context("that is not a fingerprint (expected 8 groups of 4 characters)")?;
+        if typed != inv.fingerprint() {
+            bail!("the fingerprint you entered does not match the owner of this vault. Do not accept: either it was mistyped, or the server is presenting a vault from someone other than the person you expect");
+        }
+        // 先在記憶體裡確認這個 Vault 真的解得開，才寫進本機的釘選。
+        let rec = self.api.get_vault(vault_id)?.context("the vault disappeared")?;
+        let me = rec.member(&self.entity).context("you are not a member")?;
+        if me.public_key != self.keys.public_key().to_bytes() || me.signing_public_key != self.keys.verifying_key().to_bytes() {
+            bail!("the owner invited a different key for you than the one you have now. Ask them to invite you again with your current Share Code (`osv account share-code`)");
+        }
+        vault::open(&self.keys, &self.entity, vault_id, &rec, &PinStatus::Matches)?;
+        self.seen.borrow_mut().pin(&inv.owner, inv.owner_public_key, inv.owner_signing_public_key);
+        let v = self.open_vault(vault_id)?.context("the vault disappeared")?;
+        self.save_state()?;
+        Ok(v)
+    }
+
+    /// 邀請成員（只有 owner）。`typed_fingerprint` 是使用者從對方那裡（伺服器以外的管道）拿到、自己輸入的 Fingerprint，
+    /// 必須與 Share Code 裡的公鑰算出的一致。成功後釘選對方。
+    pub fn add_member(&self, v: &VaultInfo, share_code: &str, typed_fingerprint: &str, role: &str) -> Result<u64> {
+        if !v.is_owner() {
+            bail!("only the owner of this vault can change its members");
+        }
+        let sc = ShareCode::parse(share_code).context("that is not a valid Share Code (was it copied completely?)")?;
+        let typed = identity::parse_fingerprint(typed_fingerprint).context("that is not a fingerprint (expected 8 groups of 4 characters)")?;
+        if typed != sc.fingerprint() {
+            bail!("the fingerprint you entered does not match this Share Code. Nothing was changed. Either it was mistyped, or the Share Code did not come from the person you expect");
+        }
+        let rec = self.api.get_vault(&v.id)?.context("the vault disappeared")?;
+        if rec.version != v.version {
+            bail!("the vault changed on the server (version {}); run the command again", rec.version);
+        }
+        let next = vault::add_member(&self.keys, &self.entity, &v.id, &rec, &v.key, &sc, role)?;
+        self.api.update_members(&v.id, &next)?;
+        self.seen.borrow_mut().observe_vault(&v.id, next.version, &sign::sha256(&next.message(&v.id)))?;
+        self.seen.borrow_mut().pin(&sc.entity, sc.public_key, sc.signing_public_key);
+        self.save_state()?;
+        Ok(next.version)
+    }
+
+    pub fn members(&self, v: &VaultInfo) -> Vec<MemberView> {
+        let mut out: Vec<MemberView> = v.record.members.iter().filter_map(|m| {
+            let (pk, spk) = (Self::array32(&m.public_key, "member key").ok()?, Self::array32(&m.signing_public_key, "member key").ok()?);
+            Some(MemberView { entity: m.entity.clone(), role: m.role.clone(), fingerprint: identity::fingerprint(&pk, &spk), is_me: m.entity == self.entity })
+        }).collect();
+        out.sort_by_key(|m| (m.role != vault::ROLE_OWNER, m.entity.clone()));
+        out
     }
 
     pub fn create_vault(&self, name: &str) -> Result<String> {
@@ -138,8 +297,8 @@ impl Session {
 
     /// 驗證伺服器回傳的版本（簽章、簽署者、版本號、刪除旗標都在簽章內），記入 Seen-state 後才解密。
     /// `latest`：這是「最新版本」。`strict`：簽章必須出自目前的金鑰（輪替完成後，最新版本與刪除標記都要求如此）。
-    /// 回傳 (簽章訊息的雜湊, Item, 簽章金鑰世代)；刪除標記沒有內容。
-    fn verify_item(&self, v: &VaultInfo, id: &str, rec: &ItemRecord, latest: bool, strict: bool) -> Result<([u8; 32], Option<Item>, usize)> {
+    /// 回傳 (簽章訊息的雜湊, Item, 簽章金鑰世代)；刪除標記沒有內容。別人簽的沒有「世代」（`None`）。
+    fn verify_item(&self, v: &VaultInfo, id: &str, rec: &ItemRecord, latest: bool, strict: bool) -> Result<([u8; 32], Option<Item>, Option<usize>)> {
         let bad = |what: &str| anyhow::anyhow!("item {id} version {}: {what}", rec.version);
         let prev: [u8; 32] = rec.prev_hash.as_slice().try_into().map_err(|_| bad("malformed prev_hash"))?;
         let msg = sign::item_message(&sign::ItemRecord {
@@ -152,16 +311,26 @@ impl Session {
             deleted: rec.deleted,
             signer: &rec.signer,
         });
-        let generation = std::iter::once(self.keys.verifying_key())
-            .chain(self.keys.history.iter().map(|h| h.verifying.clone()))
-            .position(|k| k.verify(&msg, &rec.signature).is_ok())
-            .ok_or_else(|| bad("invalid signature; the server may have forged or altered it"))?;
-        if strict && generation != 0 {
-            return Err(bad("signed with a retired key; after a key rotation the latest version must be signed by the current key"));
+        if rec.vault_version > v.version {
+            return Err(bad("claims to have been written under a newer vault version than the vault has"));
         }
-        if rec.signer != self.entity {
-            return Err(bad("signed under a different identity"));
-        }
+        // 自己簽的：目前或歷史的金鑰。別人簽的：名單裡的公鑰（見 vault::signer_keys）。
+        let generation = if rec.signer == self.entity {
+            let g = std::iter::once(self.keys.verifying_key())
+                .chain(self.keys.history.iter().map(|h| h.verifying.clone()))
+                .position(|k| k.verify(&msg, &rec.signature).is_ok())
+                .ok_or_else(|| bad("invalid signature; the server may have forged or altered it"))?;
+            if strict && g != 0 {
+                return Err(bad("signed with a retired key; after a key rotation the latest version must be signed by the current key"));
+            }
+            Some(g)
+        } else {
+            let keys = vault::signer_keys(&v.record, &rec.signer, rec.vault_version).map_err(|r| bad(&r.to_string()))?;
+            if !keys.iter().any(|k| k.verify(&msg, &rec.signature).is_ok()) {
+                return Err(bad("invalid signature; the server may have forged or altered it"));
+            }
+            None
+        };
         let hash = sign::record_hash(&msg);
         self.seen.borrow_mut().observe_item(&v.id, id, rec.version, &hash, rec.deleted, latest)?;
         if rec.deleted {
@@ -259,10 +428,13 @@ impl Session {
                     bail!("item {} version {n}: the hash chain is broken", s.id);
                 }
                 // 簽章世代只能往新的方向走：輪替之後不能再出現舊金鑰簽的版本
-                if oldest_seen != usize::MAX && generation > oldest_seen {
-                    bail!("item {} version {n}: signed with an older key than the version before it", s.id);
+                // 世代只對自己簽的版本有意義：自己輪替前後的版本之間，別人也可能寫過。
+                if let Some(generation) = generation {
+                    if oldest_seen != usize::MAX && generation > oldest_seen {
+                        bail!("item {} version {n}: signed with an older key than the version before it", s.id);
+                    }
+                    oldest_seen = generation;
                 }
-                oldest_seen = generation;
                 prev = hash;
                 versions += 1;
             }
@@ -286,7 +458,15 @@ impl Session {
         })
     }
 
+    fn require_writer(v: &VaultInfo) -> Result<()> {
+        if !v.can_write() {
+            bail!("you have read-only access to this vault");
+        }
+        Ok(())
+    }
+
     pub fn create_item(&self, v: &VaultInfo, item: &Item) -> Result<String> {
+        Self::require_writer(v)?;
         let id = vault::new_id()?;
         let env = item::seal(&v.key, &v.id, &id, 1, item)?;
         let msg = self.item_msg(v, &id, 1, &NO_PREV, &env, false);
@@ -298,6 +478,7 @@ impl Session {
     /// 以 `base`（讀到的版本）為基準寫入 `edited`。若有人先寫入，取回最新版並做三方合併：
     /// 修改的欄位不重疊就自動合併後重試，否則回報衝突的欄位，不覆蓋對方的修改。
     pub fn update_item(&self, v: &VaultInfo, id: &str, base: &ItemInfo, edited: Item) -> Result<u64> {
+        Self::require_writer(v)?;
         let (mut base_item, mut expected, mut prev, mut edited) = (base.item.clone(), base.version, base.hash, edited);
         for _ in 0..MAX_RETRIES {
             let env = item::seal(&v.key, &v.id, id, expected + 1, &edited)?;
@@ -327,6 +508,19 @@ impl Session {
         bail!("could not save: the item keeps changing elsewhere")
     }
 
+    /// 輪替之前先確認沒有共享的 Vault：共享 Vault 的 Vault Key 要重新包裝給每位成員，這一版還不支援，
+    /// 所以在動任何東西之前就拒絕，而不是做到一半才失敗。
+    pub fn ensure_nothing_is_shared(&self) -> Result<()> {
+        for id in self.api.list_vaults()? {
+            if let Some(rec) = self.api.get_vault(&id)?
+                && rec.members.len() > 1
+            {
+                bail!("vault {id} is shared with other people. Rotating keys while you have shared vaults is not supported yet; nothing was changed");
+            }
+        }
+        Ok(())
+    }
+
     /// 金鑰輪替的搬移步驟：把每個 Vault 換成新的 Vault Key，並把存活 Item 的最新版本用它重新加密成新版本。
     /// 可以重複執行（中斷後續做）：已經在目前金鑰底下的 Vault 與 Item 會被略過。
     /// 回傳 (搬移的 Vault 數, 重新加密的 Item 數)。
@@ -337,7 +531,10 @@ impl Session {
         let (mut vaults, mut items) = (0, 0);
         for id in self.api.list_vaults()? {
             let rec = self.api.get_vault(&id)?.with_context(|| format!("vault {id} disappeared during rotation"))?;
-            let opened = vault::open(&self.keys, &self.entity, &id, &rec)?;
+            if rec.members.len() > 1 {
+                bail!("vault {id} is shared; moving shared vaults to new keys is not supported yet");
+            }
+            let opened = vault::open(&self.keys, &self.entity, &id, &rec, &PinStatus::Matches)?;
             if opened.needs_rotation {
                 let next = vault::rotate(&self.keys, &self.entity, &id, &opened)?;
                 self.api.update_vault(&id, &next)?;
@@ -364,6 +561,7 @@ impl Session {
     }
 
     pub fn delete_item(&self, v: &VaultInfo, info: &ItemInfo) -> Result<()> {
+        Self::require_writer(v)?;
         let version = info.version + 1;
         let msg = self.item_msg(v, &info.id, version, &info.hash, &[], true);
         self.api.delete_item(&v.id, &info.id, info.version, v.version, &info.hash, &self.keys.signing.sign(&msg))?;

@@ -92,5 +92,5 @@ fn f1_forged_vault_is_rejected() {
     let mut forged = vault::create(&server, "me", &id, "Personal").unwrap();
     forged.members[0].wrapped_vault_key = crypto::wrap::wrap_key(&victim.public_key(), b"anything", &crypto::SymmetricKey::generate().unwrap()).unwrap();
     forged.signature = server.signing.sign(&forged.message(&id)).to_vec();
-    assert!(vault::open(&victim, "me", &id, &forged).is_err(), "a vault the owner never created was accepted");
+    assert!(vault::open(&victim, "me", &id, &forged, &osv::seen::PinStatus::Unpinned).is_err(), "a vault the owner never created was accepted");
 }

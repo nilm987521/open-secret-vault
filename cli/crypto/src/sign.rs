@@ -20,7 +20,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SigningKey([u8; 32]);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyingKey([u8; 32]);
 
 impl SigningKey {

@@ -14,7 +14,9 @@ export OSV_KEYRING_SERVICE="osv-e2e-$$-$RANDOM"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() {
   OSV_DATA_DIR=$W/data XDG_RUNTIME_DIR=$W/run "$B" lock >/dev/null 2>&1 || true
+  OSV_DATA_DIR=$W/data-bob XDG_RUNTIME_DIR=$W/run-bob "$B" lock >/dev/null 2>&1 || true
   command -v secret-tool >/dev/null && secret-tool clear service "$OSV_KEYRING_SERVICE" 2>/dev/null || true
+  command -v secret-tool >/dev/null && [ -n "${BOB_KEYRING:-}" ] && secret-tool clear service "$BOB_KEYRING" 2>/dev/null || true
   ./down.sh >/dev/null 2>&1 || true
   rm -rf "$W"
 }
@@ -250,5 +252,52 @@ OUT=$($B item list personal 2>&1) && fail "rollback not detected"
 [[ "$OUT" == *rollback* ]] || fail "wrong error for rollback: $OUT"
 $B state reset >/dev/null
 $B item list personal >/dev/null || fail "reading after state reset failed"
+
+# ---- ADR-0005：兩位使用者。邀請與接受（雙向核對指紋）----
+echo "sharing: invite and accept"
+BOB_KEYRING="osv-e2e-bob-$$-$RANDOM"
+mkdir -p "$W/run-bob" "$W/data-bob" "$W/cfg-bob"; chmod 700 "$W/run-bob"
+curl -sf -H "$H" -X PUT "$A/auth/userpass/users/bob" -d '{"password":"pw","token_policies":"osv"}' >/dev/null
+BOB_TOKEN=$(curl -sf -X POST "$A/auth/userpass/login/bob" -d '{"password":"pw"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['auth']['client_token'])")
+bob() { XDG_RUNTIME_DIR="$W/run-bob" OSV_DATA_DIR="$W/data-bob" OSV_CONFIG_DIR="$W/cfg-bob" OSV_KEYRING_SERVICE="$BOB_KEYRING" OSV_TOKEN="$BOB_TOKEN" "$B" "$@"; }
+BOBPW="bob master password"
+echo "$BOBPW" | bob register --password-stdin --kit-path "$W/bob-kit.txt" --recovery-path "$W/bob-rc.txt" >/dev/null
+echo "$BOBPW" | bob unlock --password-stdin >/dev/null
+fp_of() { sed -n '/^Fingerprint:/{n;s/^ *//;p}'; }
+code_of() { sed -n '/^Share Code:/{n;s/^ *//;p}'; }
+BOB_OUT=$(bob account share-code); BOB_CODE=$(echo "$BOB_OUT" | code_of); BOB_FP=$(echo "$BOB_OUT" | fp_of)
+ALICE_FP=$($B account share-code | fp_of)
+[[ "$BOB_CODE" == OSVS1-* && -n "$BOB_FP" && "$BOB_FP" != "$ALICE_FP" ]] || fail "share code output: $BOB_OUT"
+
+$B vault create Team >/dev/null
+TEAM=$($B vault list | awk '$2=="Team"{print $1}')
+printf 'team-secret\n' | $B item create team --title Shared --field concealed:password >/dev/null 2>&1
+# owner 這一側：指紋不符就什麼都不做
+$B member add team "$BOB_CODE" --role writer --fingerprint "$ALICE_FP" >/dev/null 2>&1 && fail "member add accepted another person's fingerprint"
+$B member add team "${BOB_CODE%??}" --role writer --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "a truncated Share Code was accepted"
+[ "$($B member list team | wc -l)" = 1 ] || fail "failed invitations changed the member list"
+bob invitations | grep -q 'no pending' || fail "bob was invited by a failed attempt"
+$B member add team "$BOB_CODE" --role writer --fingerprint "$BOB_FP" >/dev/null || fail "member add failed"
+# 被邀請者：接受之前看不到任何內容
+[ -z "$(bob vault list 2>/dev/null)" ] || fail "bob can see the vault before accepting"
+bob invitations | grep -q "$TEAM" || fail "invitation not listed"
+bob invitations | grep -q "$ALICE_FP" || fail "the owner's fingerprint is not shown"
+OUT=$(bob read 'op://Team/Shared/password' 2>&1) && fail "bob read before accepting: $OUT"
+[[ "$OUT" != *team-secret* ]] || fail "secret leaked before accepting"
+bob invitations accept "$TEAM" --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "accepted with the wrong fingerprint (his own)"
+[ -z "$(bob vault list 2>/dev/null)" ] || fail "a failed accept opened the vault"
+bob invitations accept "$TEAM" --fingerprint "$ALICE_FP" >/dev/null || fail "accept failed"
+bob vault list | grep -q 'Team  \[writer\]' || fail "accepted vault not listed with its role: $(bob vault list)"
+[ "$(bob read 'op://Team/Shared/password')" = team-secret ] || fail "bob cannot read the owner's item"
+bob verify team | grep -q "all signatures and hash chains valid" || fail "bob cannot verify the vault"
+printf 'from-bob\n' | bob item create team --title ByBob --field concealed:password >/dev/null 2>&1 || fail "writer cannot create an item"
+[ "$($B read 'op://Team/ByBob/password')" = from-bob ] || fail "alice cannot read bob's item"
+$B verify team | grep -q "all signatures and hash chains valid" || fail "alice cannot verify bob's signatures"
+$B member list team | grep -q "writer" || fail "member list"
+bob member add team "$BOB_CODE" --role reader --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "a writer changed the member list"
+# 共享中的帳號不能 rotate（尚未支援），而且在動任何東西之前就拒絕
+printf '%s\n' "$PW" | $B rotate --password-stdin --kit-path "$W/kit-s.txt" --recovery-path "$W/rc-s.txt" >/dev/null 2>&1 && fail "rotate went ahead while a vault is shared"
+[ ! -e "$W/kit-s.txt" ] || fail "a refused rotation wrote a kit"
+[ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data changed by a refused rotation"
 
 echo "OK"

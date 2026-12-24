@@ -211,6 +211,30 @@ impl Api {
         Ok(())
     }
 
+    /// owner 變更成員名單：整份新名單（含被移除者的紀錄）連同簽章，版本 + 1。
+    pub fn update_members(&self, id: &str, v: &SignedVault) -> Result<()> {
+        let members: Vec<Value> = v.members.iter().map(|m| json!({
+            "entity": m.entity, "role": m.role,
+            "wrapped_vault_key": BASE64.encode(&m.wrapped_vault_key),
+            "public_key": BASE64.encode(&m.public_key),
+            "signing_public_key": BASE64.encode(&m.signing_public_key),
+        })).collect();
+        let former: Vec<Value> = v.former_members.iter().map(|f| json!({
+            "entity": f.entity, "role": f.role, "removed_at": f.removed_at,
+            "signing_public_key": BASE64.encode(&f.signing_public_key),
+        })).collect();
+        let body = json!({
+            "encrypted_metadata": BASE64.encode(&v.encrypted_metadata),
+            "members": members,
+            "former_members": former,
+            "rotation_pending": v.rotation_pending,
+            "expected_version": v.version - 1,
+            "signature": BASE64.encode(&v.signature),
+        });
+        self.call("PUT", &format!("vaults/{id}"), &[], Some(&body))?;
+        Ok(())
+    }
+
     // ---- Item ----
 
     pub fn list_items(&self, vault: &str) -> Result<Vec<ItemSummary>> {

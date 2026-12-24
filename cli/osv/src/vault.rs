@@ -2,10 +2,16 @@
 
 use anyhow::{Result, bail};
 use crate::keys::AccountKeys;
-use crypto::{SymmetricKey, aead, sign, wrap};
+use crate::seen::PinStatus;
+use crypto::{SymmetricKey, aead, identity::ShareCode, sign::{self, VerifyingKey}, wrap};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_NAME_CHARS: usize = 100;
+pub const ROLE_OWNER: &str = "owner";
+pub const ROLE_WRITER: &str = "writer";
+pub const ROLE_READER: &str = "reader";
+/// 與外掛一致（members.go 的 maxMembersPerVault）。
+pub const MAX_MEMBERS: usize = 20;
 
 /// 客戶端產生的 128-bit 隨機 ID（32 位小寫十六進位），Vault 與 Item 共用。
 pub fn new_id() -> Result<String> {
@@ -79,6 +85,23 @@ pub struct SignedVault {
 }
 
 impl SignedVault {
+    pub fn member(&self, entity: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.entity == entity)
+    }
+
+    /// 名單裡唯一的 owner，而且必須就是簽署這份紀錄的人（只有 owner 能改 Vault 紀錄）。
+    /// 還沒有驗證簽章，也還沒有信任這個 owner 的公鑰。
+    pub fn owner(&self, vault_id: &str) -> Result<&Member> {
+        let mut owners = self.members.iter().filter(|m| m.role == ROLE_OWNER);
+        let (Some(o), None) = (owners.next(), owners.next()) else {
+            bail!("vault {vault_id}: the member list must have exactly one owner");
+        };
+        if o.entity != self.signer {
+            bail!("vault {vault_id}: not signed by its owner");
+        }
+        Ok(o)
+    }
+
     /// 簽章訊息；也是 Seen-state 記錄的雜湊的來源。
     pub fn message(&self, vault_id: &str) -> Vec<u8> {
         let ms: Vec<sign::Member> = self
@@ -159,18 +182,31 @@ pub struct OpenedVault {
 }
 
 /// 驗證簽章後才解開 Vault。HPKE 的 Base 模式不認證發送者，伺服器可以替任何公鑰包裝出
-/// 「合法」的 Vault Key，所以信任必須來自簽章：只有擁有自己簽章金鑰（目前或歷史）的人能產生。
+/// 「合法」的 Vault Key，所以信任必須來自簽章：
+/// - 自己是 owner：簽章必須出自自己的簽章金鑰（目前或歷史）。
+/// - 別人是 owner：簽章必須出自名單裡 owner 的簽章公鑰，而那把公鑰必須是使用者在伺服器以外核對並釘選過的
+///   （`owner_pin` 必須是 `Matches`）。名單是 owner 簽的，所以名單裡其他成員的公鑰也因此可信。
+///
 /// 簽章世代不是 0 的紀錄是輪替前簽的：呼叫端決定這時是否接受（輪替進行中才接受）。
-pub fn open(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault) -> Result<OpenedVault> {
+pub fn open(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, owner_pin: &PinStatus) -> Result<OpenedVault> {
     let bad = |what: &str| anyhow::anyhow!("vault {vault_id}: {what}");
     let msg = rec.message(vault_id);
-    let forged = || bad("invalid signature; this vault was not created by you (the server may have forged it)");
-    let (generation, ()) = std::iter::once(keys.verifying_key())
-        .chain(keys.history.iter().map(|h| h.verifying.clone()))
-        .enumerate()
-        .find_map(|(i, vk)| vk.verify(&msg, &rec.signature).ok().map(|()| (i, ())))
-        .ok_or_else(forged)?;
-    if rec.signer != entity {
+    let owner = rec.owner(vault_id)?;
+    let generation = if owner.entity == entity {
+        std::iter::once(keys.verifying_key())
+            .chain(keys.history.iter().map(|h| h.verifying.clone()))
+            .position(|vk| vk.verify(&msg, &rec.signature).is_ok())
+            .ok_or_else(|| bad("invalid signature; this vault was not created by you (the server may have forged it)"))?
+    } else {
+        if *owner_pin != PinStatus::Matches {
+            return Err(bad("the owner's keys have not been verified by you; see `osv invitations`"));
+        }
+        VerifyingKey::from_bytes(&owner.signing_public_key)
+            .and_then(|vk| vk.verify(&msg, &rec.signature))
+            .map_err(|_| bad("invalid signature; this vault was not signed by its owner (the server may have forged it)"))?;
+        0
+    };
+    if rec.signer != owner.entity {
         return Err(bad("signed under a different identity"));
     }
     let me = rec.members.iter().find(|m| m.entity == entity).ok_or_else(|| bad("you are not a member"))?;
@@ -217,9 +253,89 @@ pub fn rotate(new_keys: &AccountKeys, entity: &str, vault_id: &str, opened: &Ope
     Ok(v)
 }
 
+/// owner 邀請一位成員：把 Vault Key 以對方的公鑰包裝，簽新名單（版本 + 1）。
+/// 呼叫端必須已經讓使用者核對過 `invitee` 的 Fingerprint。其他欄位（metadata、歷史、被移除者）原樣保留。
+pub fn add_member(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, vault_key: &SymmetricKey, invitee: &ShareCode, role: &str) -> Result<SignedVault> {
+    if rec.owner(vault_id)?.entity != entity {
+        bail!("only the owner of a vault can change its members");
+    }
+    if role != ROLE_WRITER && role != ROLE_READER {
+        bail!("role must be {ROLE_WRITER} or {ROLE_READER}");
+    }
+    if invitee.entity == entity {
+        bail!("you cannot invite yourself");
+    }
+    if rec.member(&invitee.entity).is_some() {
+        bail!("{} is already a member of this vault", invitee.entity);
+    }
+    if rec.members.len() >= MAX_MEMBERS {
+        bail!("a vault can have at most {MAX_MEMBERS} members");
+    }
+    let to = wrap::PublicKey::from_bytes(&invitee.public_key)?;
+    let mut v = rec.clone();
+    v.version += 1;
+    v.members.push(Member {
+        entity: invitee.entity.clone(),
+        role: role.into(),
+        wrapped_vault_key: wrap::wrap_key(&to, &aad_key(vault_id), vault_key)?,
+        public_key: invitee.public_key.to_vec(),
+        signing_public_key: invitee.signing_public_key.to_vec(),
+    });
+    v.signer = entity.into();
+    v.signature = keys.signing.sign(&v.message(vault_id)).to_vec();
+    Ok(v)
+}
+
+/// 為什麼一個簽章者的簽章不被接受。
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignerRefusal {
+    NotAMember,
+    ReadOnly,
+    RemovedBefore { removed_at: u64 },
+}
+
+impl std::fmt::Display for SignerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAMember => f.write_str("signed by someone who is not a member of this vault"),
+            Self::ReadOnly => f.write_str("signed by a reader, who may not write"),
+            Self::RemovedBefore { removed_at } => write!(f, "signed by a former member after their removal (vault version {removed_at})"),
+        }
+    }
+}
+
+/// 一個 Item 版本的簽章者可以用哪些公鑰驗證：目前名單裡 writer 以上的成員，加上被移除的成員
+/// 在被移除之前（`vault_version` 小於 `removed_at`）簽的。回傳可驗證的公鑰候選。
+pub fn signer_keys(rec: &SignedVault, signer: &str, vault_version: u64) -> Result<Vec<VerifyingKey>, SignerRefusal> {
+    let mut out = vec![];
+    let mut refusal = SignerRefusal::NotAMember;
+    if let Some(m) = rec.member(signer) {
+        if m.role == ROLE_READER {
+            refusal = SignerRefusal::ReadOnly;
+        } else if let Ok(k) = VerifyingKey::from_bytes(&m.signing_public_key) {
+            out.push(k);
+        }
+    }
+    for f in rec.former_members.iter().filter(|f| f.entity == signer) {
+        if vault_version < f.removed_at {
+            if let Ok(k) = VerifyingKey::from_bytes(&f.signing_public_key) {
+                out.push(k);
+            }
+        } else if out.is_empty() {
+            refusal = SignerRefusal::RemovedBefore { removed_at: f.removed_at };
+        }
+    }
+    if out.is_empty() { Err(refusal) } else { Ok(out) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 自己是 owner 的 Vault 不看釘選。
+    fn open(k: &AccountKeys, e: &str, id: &str, r: &SignedVault) -> Result<OpenedVault> {
+        super::open(k, e, id, r, &PinStatus::Unpinned)
+    }
 
     fn keys() -> AccountKeys {
         AccountKeys::generate().unwrap()
@@ -373,5 +489,113 @@ mod tests {
         let mut v = rotate(&nk, "me", &id, &o).unwrap();
         v.key_history[0] ^= 1;
         assert!(open(&nk, "me", &id, &v).is_err(), "history is covered by the signature");
+    }
+
+    fn roster(k: &AccountKeys, id: &str) -> (SignedVault, AccountKeys, AccountKeys) {
+        let (writer, reader) = (keys(), keys());
+        let mut v = create(k, "owner", id, "T").unwrap();
+        let mk = |e: &str, role: &str, a: &AccountKeys| Member {
+            entity: e.into(), role: role.into(), wrapped_vault_key: vec![1; 60],
+            public_key: a.public_key().to_bytes().to_vec(), signing_public_key: a.verifying_key().to_bytes().to_vec(),
+        };
+        v.members.push(mk("writer", ROLE_WRITER, &writer));
+        v.members.push(mk("reader", ROLE_READER, &reader));
+        (v, writer, reader)
+    }
+
+    #[test]
+    fn who_may_have_signed_an_item() {
+        let k = keys();
+        let id = new_id().unwrap();
+        let (mut v, writer, reader) = roster(&k, &id);
+        let key_of = |a: &AccountKeys| a.verifying_key();
+        // owner 與 writer 可以，reader 與陌生人不行
+        assert_eq!(signer_keys(&v, "owner", 1).unwrap(), vec![key_of(&k)]);
+        assert_eq!(signer_keys(&v, "writer", 1).unwrap(), vec![key_of(&writer)]);
+        assert_eq!(signer_keys(&v, "reader", 1).unwrap_err(), SignerRefusal::ReadOnly);
+        assert_eq!(signer_keys(&v, "stranger", 1).unwrap_err(), SignerRefusal::NotAMember);
+        let _ = reader;
+        // writer 被移除（在 Vault 版本 5）：5 之前簽的有效，5 以後無效
+        let gone = v.members.remove(1);
+        v.former_members.push(FormerMember { entity: "writer".into(), role: gone.role, signing_public_key: gone.signing_public_key, removed_at: 5 });
+        assert_eq!(signer_keys(&v, "writer", 4).unwrap(), vec![key_of(&writer)]);
+        assert_eq!(signer_keys(&v, "writer", 5).unwrap_err(), SignerRefusal::RemovedBefore { removed_at: 5 });
+        assert_eq!(signer_keys(&v, "writer", 99).unwrap_err(), SignerRefusal::RemovedBefore { removed_at: 5 });
+    }
+
+    #[test]
+    fn a_member_who_was_removed_and_added_back_can_use_both_eras() {
+        let k = keys();
+        let id = new_id().unwrap();
+        let (mut v, writer, _) = roster(&k, &id);
+        let newer = keys();
+        let gone = v.members.remove(1);
+        v.former_members.push(FormerMember { entity: "writer".into(), role: gone.role.clone(), signing_public_key: gone.signing_public_key.clone(), removed_at: 5 });
+        v.members.push(Member { signing_public_key: newer.verifying_key().to_bytes().to_vec(), ..gone });
+        // 舊時代：只認舊金鑰；現在：現在的金鑰（新的），但不接受「被移除之後仍用舊金鑰」的新版本
+        let at4 = signer_keys(&v, "writer", 4).unwrap();
+        assert!(at4.contains(&writer.verifying_key()) && at4.contains(&newer.verifying_key()));
+        let at9 = signer_keys(&v, "writer", 9).unwrap();
+        assert_eq!(at9, vec![newer.verifying_key()]);
+    }
+
+    #[test]
+    fn only_the_owner_adds_members_and_only_valid_ones() {
+        let k = keys();
+        let id = new_id().unwrap();
+        let v = create(&k, "owner", &id, "T").unwrap();
+        let opened = open(&k, "owner", &id, &v).unwrap();
+        let invitee = keys();
+        let sc = ShareCode::new("bob", &invitee.public_key(), &invitee.verifying_key()).unwrap();
+        let v2 = add_member(&k, "owner", &id, &v, &opened.key, &sc, ROLE_READER).unwrap();
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.member("bob").unwrap().role, ROLE_READER);
+        // 新成員的 Vault Key 只有他自己解得開，而且是同一把
+        let theirs = wrap::unwrap_key(&invitee.encryption, &aad_key(&id), &v2.member("bob").unwrap().wrapped_vault_key).unwrap();
+        assert_eq!(theirs.as_bytes(), opened.key.as_bytes());
+        assert!(wrap::unwrap_key(&k.encryption, &aad_key(&id), &v2.member("bob").unwrap().wrapped_vault_key).is_err());
+        // 簽章、名單與版本都被涵蓋
+        assert!(open(&k, "owner", &id, &v2).is_ok());
+        let mut t = v2.clone();
+        t.members[1].role = ROLE_WRITER.into();
+        assert!(open(&k, "owner", &id, &t).is_err(), "roles are signed");
+        // 非 owner、重複、自己、無效角色、超過上限
+        assert!(add_member(&invitee, "bob", &id, &v2, &opened.key, &sc, ROLE_READER).is_err());
+        assert!(add_member(&k, "owner", &id, &v2, &opened.key, &sc, ROLE_READER).is_err());
+        let me = ShareCode::new("owner", &k.public_key(), &k.verifying_key()).unwrap();
+        assert!(add_member(&k, "owner", &id, &v, &opened.key, &me, ROLE_READER).is_err());
+        assert!(add_member(&k, "owner", &id, &v, &opened.key, &sc, ROLE_OWNER).is_err());
+        let mut full = v.clone();
+        for i in 0..MAX_MEMBERS - 1 {
+            full.members.push(Member { entity: format!("m{i}"), role: ROLE_READER.into(), wrapped_vault_key: vec![1], public_key: vec![0; 32], signing_public_key: vec![0; 32] });
+        }
+        assert!(add_member(&k, "owner", &id, &full, &opened.key, &sc, ROLE_READER).is_err());
+    }
+
+    #[test]
+    fn a_non_owner_trusts_the_vault_only_through_a_verified_owner_key() {
+        let (owner, bob) = (keys(), keys());
+        let id = new_id().unwrap();
+        let v = create(&owner, "owner", &id, "Shared").unwrap();
+        let o = open(&owner, "owner", &id, &v).unwrap();
+        let sc = ShareCode::new("bob", &bob.public_key(), &bob.verifying_key()).unwrap();
+        let v = add_member(&owner, "owner", &id, &v, &o.key, &sc, ROLE_WRITER).unwrap();
+        // 釘選沒有核對過就不解密
+        for status in [PinStatus::Unpinned, PinStatus::Changed(crate::seen::Pin { public_key: [0; 32], signing_public_key: [0; 32] })] {
+            assert!(super::open(&bob, "bob", &id, &v, &status).is_err());
+        }
+        let opened = super::open(&bob, "bob", &id, &v, &PinStatus::Matches).unwrap();
+        assert_eq!((opened.meta.name.as_str(), opened.generation), ("Shared", 0));
+        assert_eq!(opened.key.as_bytes(), o.key.as_bytes());
+        // owner 以外的人簽的名單（例如 writer 自己改成 owner）不行
+        let mut forged = v.clone();
+        forged.members[1].role = ROLE_OWNER.into();
+        forged.signer = "bob".into();
+        forged.signature = bob.signing.sign(&forged.message(&id)).to_vec();
+        assert!(super::open(&bob, "bob", &id, &forged, &PinStatus::Matches).is_err(), "two owners");
+        let mut forged = v.clone();
+        forged.signer = "bob".into();
+        forged.signature = bob.signing.sign(&forged.message(&id)).to_vec();
+        assert!(super::open(&bob, "bob", &id, &forged, &PinStatus::Matches).is_err(), "not signed by the owner");
     }
 }
