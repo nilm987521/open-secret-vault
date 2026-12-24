@@ -97,10 +97,18 @@ fn handle(st: &mut Store, method: &str, target: &str, body: &Value) -> (u16, Val
             v["encrypted_metadata"] = body["encrypted_metadata"].clone();
             v["key_history"] = body["key_history"].clone();
             v["signature"] = body["signature"].clone();
-            v["members"][0]["wrapped_vault_key"] = body["wrapped_vault_key"].clone();
-            // 與外掛一致：名單裡自己的公鑰跟著目前註冊的 Account
-            v["members"][0]["public_key"] = pk;
-            v["members"][0]["signing_public_key"] = spk;
+            if body["members"].is_array() {
+                // 整份新名單（owner 簽的）；外掛只核對名單公鑰等於已註冊的公鑰
+                for k in ["members", "former_members", "rotation_pending"] {
+                    v[k] = body[k].clone();
+                }
+                let _ = (pk, spk);
+            } else {
+                v["members"][0]["wrapped_vault_key"] = body["wrapped_vault_key"].clone();
+                // 與外掛一致：名單裡自己的公鑰跟著目前註冊的 Account
+                v["members"][0]["public_key"] = pk;
+                v["members"][0]["signing_public_key"] = spk;
+            }
             (200, json!({"version": version}))
         }
         ("PUT", ["vaults", id]) => {

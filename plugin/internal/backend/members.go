@@ -183,6 +183,8 @@ func sameFormer(a, b formerMember) bool {
 // memberChange 是驗證通過的名單變更。
 type memberChange struct {
 	added, removed []string
+	// retired：仍在名單、但簽章公鑰換了的成員（輪替後由 owner 重新認可）。舊金鑰簽的歷史版本靠 former_members 的紀錄繼續有效。
+	retired []string
 }
 
 // checkMemberChange 驗證 owner 提交的新名單。簽章只證明 owner 同意這份名單；
@@ -223,13 +225,17 @@ func (b *osvBackend) checkMemberChange(ctx context.Context, s logical.Storage, o
 			ch.added = append(ch.added, ent)
 		}
 	}
-	for ent := range old.Members {
-		if _, still := members[ent]; !still {
+	for ent, prev := range old.Members {
+		cur, still := members[ent]
+		if !still {
 			ch.removed = append(ch.removed, ent)
+		} else if !bytes.Equal(prev.SigningPublicKey, cur.SigningPublicKey) {
+			ch.retired = append(ch.retired, ent)
 		}
 	}
 
-	// former_members 只增不減：既有的部分不能動，新增的恰好是這次被移除的人。
+	// former_members 只增不減：既有的部分不能動，新增的恰好是這次被移除的人，
+	// 以及簽章公鑰被換掉的人（記下被換掉的那一把）。
 	if len(former) < len(old.FormerMembers) {
 		return nil, badMembers("former_members cannot shrink")
 	}
@@ -239,18 +245,24 @@ func (b *osvBackend) checkMemberChange(ctx context.Context, s logical.Storage, o
 		}
 	}
 	appended := former[len(old.FormerMembers):]
-	if len(appended) != len(ch.removed) {
-		return nil, badMembers("every removed member must be recorded in former_members, and only they")
+	if len(appended) != len(ch.removed)+len(ch.retired) {
+		return nil, badMembers("every removed member and every replaced signing key must be recorded in former_members, and only those")
+	}
+	removed, retired := map[string]bool{}, map[string]bool{}
+	for _, e := range ch.removed {
+		removed[e] = true
+	}
+	for _, e := range ch.retired {
+		retired[e] = true
 	}
 	seen := map[string]bool{}
 	for _, f := range appended {
 		prev, wasMember := old.Members[f.Entity]
-		_, stillMember := members[f.Entity]
 		switch {
-		case !wasMember || stillMember || seen[f.Entity]:
-			return nil, badMembers("former_members lists %q, who was not removed in this update", f.Entity)
+		case !wasMember || seen[f.Entity] || (!removed[f.Entity] && !retired[f.Entity]):
+			return nil, badMembers("former_members lists %q, who was neither removed nor re-keyed in this update", f.Entity)
 		case f.Role != prev.Role || !bytes.Equal(f.SigningPublicKey, prev.SigningPublicKey):
-			return nil, badMembers("former member %q does not match the member that was removed", f.Entity)
+			return nil, badMembers("former member %q does not match the member that was removed or re-keyed", f.Entity)
 		case f.RemovedAt != newVersion:
 			return nil, badMembers("removed_at must be the new vault version (%d)", newVersion)
 		}

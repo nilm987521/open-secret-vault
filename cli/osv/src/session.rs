@@ -463,15 +463,18 @@ impl Session {
         })
     }
 
-    fn require_writer(v: &VaultInfo) -> Result<()> {
+    fn require_writer(&self, v: &VaultInfo) -> Result<()> {
         if !v.can_write() {
             bail!("you have read-only access to this vault");
+        }
+        if self.needs_approval(v) {
+            bail!("you rotated your keys and the owner ({}) has not approved the new ones for this vault yet, so what you write would not be accepted by the others. Send them your new Share Code (`osv account share-code`) and ask them to run `osv member rekey`", v.owner());
         }
         Ok(())
     }
 
     pub fn create_item(&self, v: &VaultInfo, item: &Item) -> Result<String> {
-        Self::require_writer(v)?;
+        self.require_writer(v)?;
         let id = vault::new_id()?;
         let env = item::seal(&v.key, &v.id, &id, 1, item)?;
         let msg = self.item_msg(v, &id, 1, &NO_PREV, &env, false);
@@ -483,7 +486,7 @@ impl Session {
     /// 以 `base`（讀到的版本）為基準寫入 `edited`。若有人先寫入，取回最新版並做三方合併：
     /// 修改的欄位不重疊就自動合併後重試，否則回報衝突的欄位，不覆蓋對方的修改。
     pub fn update_item(&self, v: &VaultInfo, id: &str, base: &ItemInfo, edited: Item) -> Result<u64> {
-        Self::require_writer(v)?;
+        self.require_writer(v)?;
         let (mut base_item, mut expected, mut prev, mut edited) = (base.item.clone(), base.version, base.hash, edited);
         for _ in 0..MAX_RETRIES {
             let env = item::seal(&v.key, &v.id, id, expected + 1, &edited)?;
@@ -513,19 +516,6 @@ impl Session {
         bail!("could not save: the item keeps changing elsewhere")
     }
 
-    /// 輪替之前先確認沒有共享的 Vault：共享 Vault 的 Vault Key 要重新包裝給每位成員，這一版還不支援，
-    /// 所以在動任何東西之前就拒絕，而不是做到一半才失敗。
-    pub fn ensure_nothing_is_shared(&self) -> Result<()> {
-        for id in self.api.list_vaults()? {
-            if let Some(rec) = self.api.get_vault(&id)?
-                && rec.members.len() > 1
-            {
-                bail!("vault {id} is shared with other people. Rotating keys while you have shared vaults is not supported yet; nothing was changed");
-            }
-        }
-        Ok(())
-    }
-
     /// 金鑰輪替的搬移步驟：把每個 Vault 換成新的 Vault Key，並把存活 Item 的最新版本用它重新加密成新版本。
     /// 可以重複執行（中斷後續做）：已經在目前金鑰底下的 Vault 與 Item 會被略過。
     /// 回傳 (搬移的 Vault 數, 重新加密的 Item 數)。
@@ -536,13 +526,23 @@ impl Session {
         let (mut vaults, mut items) = (0, 0);
         for id in self.api.list_vaults()? {
             let rec = self.api.get_vault(&id)?.with_context(|| format!("vault {id} disappeared during rotation"))?;
-            if rec.members.len() > 1 {
-                bail!("vault {id} is shared; moving shared vaults to new keys is not supported yet");
+            // 別人擁有的 Vault 不由我搬移：owner 核對我的新指紋、執行 `osv member rekey` 之後才換成新金鑰。
+            // 在那之前我用保留的舊私鑰繼續讀（見 `awaiting_approval`）。
+            if rec.owner(&id)?.entity != self.entity {
+                // owner 已經認可我的新金鑰、而我可以寫：把我自己寫的、最新版本還是舊簽章金鑰簽的 Item 重簽一次。
+                // 輪替完成後，自己簽的最新版本必須出自目前的金鑰；owner 無法替我簽。
+                if let Fetched::Open(v) = self.fetch_vault(&id)?
+                    && v.can_write()
+                    && !self.needs_approval(&v)
+                {
+                    items += self.resign_own_items(&v)?;
+                }
+                continue;
             }
             let opened = vault::open(&self.keys, &self.entity, &id, &rec, &PinStatus::Matches)?;
             if opened.needs_rotation {
-                let next = vault::rotate(&self.keys, &self.entity, &id, &opened)?;
-                self.api.update_vault(&id, &next)?;
+                let next = vault::rotate(&self.keys, &self.entity, &id, &rec, &opened)?;
+                self.api.update_members(&id, &next).context("moving a shared vault to your new keys failed. If one of its members rotated their own keys recently, approve them first with `osv member rekey`, then run `osv rotate --resume`")?;
                 self.seen.borrow_mut().observe_vault(&id, next.version, &sign::sha256(&next.message(&id)))?;
                 vaults += 1;
             }
@@ -571,6 +571,28 @@ impl Session {
         Ok(moved)
     }
 
+    /// 我自己簽的最新版本若還是舊簽章金鑰簽的，就以相同內容存成新的一版（用目前的金鑰簽）。回傳重簽的 Item 數。
+    fn resign_own_items(&self, v: &VaultInfo) -> Result<usize> {
+        let mut n_resigned = 0;
+        for s in self.api.list_items(&v.id)? {
+            let Some(rec) = self.api.get_item(&v.id, &s.id, None)? else { continue };
+            if rec.signer != self.entity {
+                continue;
+            }
+            let (hash, item, generation) = self.verify_item(v, &s.id, &rec, true, false)?;
+            let (Some(item), Some(g)) = (item, generation) else { continue };
+            if g == 0 {
+                continue;
+            }
+            let env = item::seal(&v.key, &v.id, &s.id, rec.version + 1, &item)?;
+            let msg = self.item_msg(v, &s.id, rec.version + 1, &hash, &env, false);
+            let n = self.api.put_item(&v.id, &s.id, &ItemWrite { envelope: &env, expected_version: Some(rec.version), vault_version: v.version, prev_hash: &hash, signature: &self.keys.signing.sign(&msg) })?;
+            self.seen.borrow_mut().observe_item(&v.id, &s.id, n, &sign::record_hash(&msg), false, true)?;
+            n_resigned += 1;
+        }
+        Ok(n_resigned)
+    }
+
     /// 有沒有存活 Item 的最新版本還在舊的 Vault Key 底下（輪替做到一半）。
     fn has_unmoved_items(&self, v: &VaultInfo) -> Result<bool> {
         for s in self.api.list_items(&v.id)? {
@@ -582,6 +604,44 @@ impl Session {
             }
         }
         Ok(false)
+    }
+
+    /// 我輪替過帳號金鑰，但 owner 還沒重新認可的 Vault（別人擁有、名單裡我的公鑰不是我現在的）。
+    /// 在 owner 執行 `osv member rekey` 之前，我只能用保留的舊私鑰讀，不能寫。
+    pub fn awaiting_approval(&self) -> Result<Vec<VaultInfo>> {
+        Ok(self.vaults()?.into_iter().filter(|v| self.needs_approval(v)).collect())
+    }
+
+    fn needs_approval(&self, v: &VaultInfo) -> bool {
+        !v.is_owner() && v.record.member(&self.entity).is_some_and(|m| m.public_key != self.keys.public_key().to_bytes() || m.signing_public_key != self.keys.verifying_key().to_bytes())
+    }
+
+    /// 重新認可一位輪替過帳號金鑰的成員（只有 owner）。`typed_fingerprint` 是使用者從對方那裡
+    /// （伺服器以外的管道）拿到、自己輸入的「新」Fingerprint。成功後把本機的釘選換成新的公鑰。
+    pub fn rekey_member(&self, v: &VaultInfo, share_code: &str, typed_fingerprint: &str) -> Result<u64> {
+        if !v.is_owner() {
+            bail!("only the owner of this vault can change its members");
+        }
+        let sc = ShareCode::parse(share_code).context("that is not a valid Share Code (was it copied completely?)")?;
+        let typed = identity::parse_fingerprint(typed_fingerprint).context("that is not a fingerprint (expected 8 groups of 4 characters)")?;
+        if typed != sc.fingerprint() {
+            bail!("the fingerprint you entered does not match this Share Code. Nothing was changed");
+        }
+        let rec = self.api.get_vault(&v.id)?.context("the vault disappeared")?;
+        if rec.version != v.version {
+            bail!("the vault changed on the server (version {}); run the command again", rec.version);
+        }
+        let next = vault::rekey_member(&self.keys, &self.entity, &v.id, &rec, &v.key, &sc)?;
+        self.api.update_members(&v.id, &next)?;
+        self.seen.borrow_mut().observe_vault(&v.id, next.version, &sign::sha256(&next.message(&v.id)))?;
+        self.seen.borrow_mut().pin(&sc.entity, sc.public_key, sc.signing_public_key);
+        self.save_state()?;
+        Ok(next.version)
+    }
+
+    /// 本機釘選的某個 entity 的 Fingerprint（核對過的那一組）。
+    pub fn pinned_fingerprint(&self, entity: &str) -> Option<[u8; identity::FINGERPRINT_LEN]> {
+        self.seen.borrow().pinned(entity).map(|p| identity::fingerprint(&p.public_key, &p.signing_public_key))
     }
 
     /// 移除成員（只有 owner）。對方立刻讀不到這個 Vault，但他手上的 Vault Key 仍然有效，
@@ -634,7 +694,7 @@ impl Session {
     }
 
     pub fn delete_item(&self, v: &VaultInfo, info: &ItemInfo) -> Result<()> {
-        Self::require_writer(v)?;
+        self.require_writer(v)?;
         let version = info.version + 1;
         let msg = self.item_msg(v, &info.id, version, &info.hash, &[], true);
         self.api.delete_item(&v.id, &info.id, info.version, v.version, &info.hash, &self.keys.signing.sign(&msg))?;

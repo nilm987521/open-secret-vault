@@ -296,10 +296,6 @@ printf 'from-bob\n' | bob item create team --title ByBob --field concealed:passw
 has "all signatures and hash chains valid" "$($B verify team)" || fail "alice cannot verify bob's signatures"
 has "writer" "$($B member list team)" || fail "member list"
 bob member add team "$BOB_CODE" --role reader --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "a writer changed the member list"
-# 共享中的帳號不能 rotate（尚未支援），而且在動任何東西之前就拒絕
-printf '%s\n' "$PW" | $B rotate --password-stdin --kit-path "$W/kit-s.txt" --recovery-path "$W/rc-s.txt" >/dev/null 2>&1 && fail "rotate went ahead while a vault is shared"
-[ ! -e "$W/kit-s.txt" ] || fail "a refused rotation wrote a kit"
-[ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data changed by a refused rotation"
 
 echo "sharing: remove and rotate the vault key"
 BOB_ENT=$($B member list team | awk '$2=="writer"{print $1}')
@@ -327,5 +323,60 @@ OUT=$(printf 'x\n' | $B item create team --title AfterRotate --field concealed:p
 ! has "has not been rotated" "$OUT" || fail "reminder after rotation"
 $B vault rotate-key team >/dev/null || fail "a second rotate-key failed"
 [ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data unreadable after the second rotate-key"
+
+echo "sharing: a member rotates, the owner approves"
+# bob 被移除之後再邀請回來（釘選還在，所以不需要再接受一次）
+$B member add team "$BOB_CODE" --role writer --fingerprint "$BOB_FP" >/dev/null || fail "re-inviting bob failed"
+[ "$(bob read 'op://Team/Shared/password')" = team-secret ] || fail "bob cannot read after being added back"
+printf 'bob-before\n' | bob item create team --title BobBefore --field concealed:password >/dev/null 2>&1 || fail "bob cannot write after being added back"
+OUT=$(printf '%s\n' "$BOBPW" | bob rotate --password-stdin --kit-path "$W/bob-kit2.txt" --recovery-path "$W/bob-rc2.txt" 2>&1) || fail "bob's rotate failed: $OUT"
+has "approve your new keys first" "$OUT" || fail "bob was not told to wait for the owner: $OUT"
+has "$TEAM" "$OUT" || fail "the waiting vault is not listed: $OUT"
+# 在 owner 認可之前：還讀得到（舊私鑰還在），但不能寫，status 列出等待中的 Vault
+[ "$(bob read 'op://Team/BobBefore/password')" = bob-before ] || fail "bob cannot read while waiting for approval"
+OUT=$(printf 'x\n' | bob item create team --title TooEarly --field concealed:password 2>&1) && fail "bob wrote while unapproved"
+has "member rekey" "$OUT" || fail "no instruction when a write is refused: $OUT"
+has "$TEAM" "$(bob status)" || fail "status does not list the vault awaiting approval"
+BOB_NEW_OUT=$(bob account share-code); BOB_NEW_CODE=$(echo "$BOB_NEW_OUT" | code_of); BOB_NEW_FP=$(echo "$BOB_NEW_OUT" | fp_of)
+[ "$BOB_NEW_FP" != "$BOB_FP" ] || fail "rotation did not change bob's fingerprint"
+# owner：舊指紋、別人的指紋都不行；輸入新指紋才認可
+$B member rekey team "$BOB_NEW_CODE" --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "rekey accepted the OLD fingerprint"
+$B member rekey team "$BOB_NEW_CODE" --fingerprint "$ALICE_FP" >/dev/null 2>&1 && fail "rekey accepted another person's fingerprint"
+$B member rekey team "$BOB_NEW_CODE" --fingerprint "$BOB_NEW_FP" >/dev/null || fail "rekey failed"
+$B member rekey team "$BOB_NEW_CODE" --fingerprint "$BOB_NEW_FP" >/dev/null 2>&1 && fail "rekey of keys that were already approved"
+has "$BOB_NEW_FP" "$($B member list team)" || fail "the member list does not show the new fingerprint"
+# bob：續做輪替，丟掉舊私鑰，然後用新金鑰讀寫
+BOB_NEW_RC=$(grep -o 'OSVR1-[A-Z0-9-]*' "$W/bob-rc2.txt")
+OUT=$(printf '%s\n%s\n' "$BOBPW" "$BOB_NEW_RC" | bob rotate --resume --password-stdin --kit-path "$W/bob-kit3.txt" --recovery-path "$W/bob-rc3.txt" 2>&1) || fail "bob's rotate --resume failed: $OUT"
+has "Rotation complete" "$OUT" || fail "bob's rotation did not complete: $OUT"
+[ "$(bob read 'op://Team/Shared/password')" = team-secret ] || fail "bob cannot read with the new keys"
+[ "$(bob read 'op://Team/BobBefore/password')" = bob-before ] || fail "bob's earlier item is unreadable"
+printf 'bob-after\n' | bob item create team --title BobAfter --field concealed:password >/dev/null 2>&1 || fail "bob cannot write with the new keys"
+[ "$($B read 'op://Team/BobAfter/password')" = bob-after ] || fail "alice cannot read what bob wrote with his new keys"
+[ "$($B read 'op://Team/BobBefore/password')" = bob-before ] || fail "alice cannot read bob's item from before his rotation"
+has "all signatures and hash chains valid" "$($B verify team)" || fail "owner cannot verify across bob's key change"
+has "all signatures and hash chains valid" "$(bob verify team)" || fail "bob cannot verify across his own key change"
+! has "$TEAM" "$(bob status)" || fail "status still lists the vault after approval"
+
+echo "sharing: the owner rotates"
+has "$ALICE_FP" "$($B account share-code)" || fail "alice's fingerprint changed before her rotation"
+OUT=$(printf '%s\n' "$PW" | $B rotate --password-stdin --kit-path "$W/kit-s2.txt" --recovery-path "$W/rc-s2.txt" 2>&1) || fail "alice's rotate failed with a shared vault: $OUT"
+has "Rotation complete" "$OUT" || fail "alice's rotation did not complete: $OUT"
+has "shared vaults" "$OUT" || fail "no note for the members: $OUT"
+NEW_ALICE_FP=$($B account share-code | fp_of)
+[ "$NEW_ALICE_FP" != "$ALICE_FP" ] || fail "alice's fingerprint did not change"
+[ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "alice cannot read her shared vault after rotating"
+has "all signatures and hash chains valid" "$($B verify team)" || fail "alice's own history does not verify after rotating"
+# bob：owner 的金鑰變了，不再靜默信任，要重新核對
+[ -z "$(bob vault list 2>/dev/null)" ] || fail "bob still trusts the owner's old keys"
+OUT=$(bob invitations)
+has "WARNING" "$OUT" || fail "no warning that the owner's keys changed: $OUT"
+bob invitations accept "$TEAM" --fingerprint "$ALICE_FP" >/dev/null 2>&1 && fail "bob re-accepted with the owner's OLD fingerprint"
+bob invitations accept "$TEAM" --fingerprint "$NEW_ALICE_FP" >/dev/null || fail "bob could not re-accept with the new fingerprint"
+[ "$(bob read 'op://Team/Shared/password')" = team-secret ] || fail "bob cannot read after the owner rotated"
+[ "$(bob read 'op://Team/BobAfter/password')" = bob-after ] || fail "bob's own item unreadable after the owner rotated"
+has "all signatures and hash chains valid" "$(bob verify team)" || fail "bob cannot verify the owner's old history"
+printf 'bob-again\n' | bob item create team --title BobAgain --field concealed:password >/dev/null 2>&1 || fail "bob cannot write after the owner rotated"
+[ "$($B read 'op://Team/BobAgain/password')" = bob-again ] || fail "alice cannot read bob's new item"
 
 echo "OK"

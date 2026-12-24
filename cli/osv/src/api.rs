@@ -197,20 +197,6 @@ impl Api {
         Ok(())
     }
 
-    /// 輪替：以新的 Vault Key 與包裝金鑰更新既有的 Vault（版本 + 1，已簽章）。
-    pub fn update_vault(&self, id: &str, v: &SignedVault) -> Result<()> {
-        let me = v.members.first().context("a vault needs its owner")?;
-        let body = json!({
-            "encrypted_metadata": BASE64.encode(&v.encrypted_metadata),
-            "wrapped_vault_key": BASE64.encode(&me.wrapped_vault_key),
-            "key_history": BASE64.encode(&v.key_history),
-            "expected_version": v.version - 1,
-            "signature": BASE64.encode(&v.signature),
-        });
-        self.call("PUT", &format!("vaults/{id}"), &[], Some(&body))?;
-        Ok(())
-    }
-
     /// owner 變更成員名單：整份新名單（含被移除者的紀錄）連同簽章，版本 + 1。
     pub fn update_members(&self, id: &str, v: &SignedVault) -> Result<()> {
         let members: Vec<Value> = v.members.iter().map(|m| json!({

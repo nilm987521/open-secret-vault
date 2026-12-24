@@ -55,6 +55,15 @@ enum MemberCmd {
     },
     /// 列出成員、角色與各自的 Fingerprint
     List { vault: String },
+    /// 重新認可一位輪替過帳號金鑰（`osv rotate`）的成員：核對他「新」的 Fingerprint，換掉名單裡的公鑰
+    Rekey {
+        vault: String,
+        /// 對方輪替之後印出的新 Share Code
+        share_code: String,
+        /// 對方告訴你的新 Fingerprint；省略則提示輸入
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
     /// 移除成員（只有 owner）。對方立刻讀不到這個 Vault，但他手上的 Vault Key 仍然有效，
     /// 所以之後請執行 `osv vault rotate-key`
     Remove {
@@ -422,9 +431,19 @@ fn main() -> Result<()> {
                 Ok(None) => println!("openbao token: none (run `osv login`)"),
                 Err(e) => println!("openbao token: error: {e}"),
             }
-            match Client::new(socket).status() {
+            match Client::new(socket.clone()).status() {
                 Ok((n, left)) => println!("agent: running, {n} key(s), locks in {left}s of inactivity"),
                 Err(_) => println!("agent: not running (locked)"),
+            }
+            // 輪替過金鑰、等 owner 重新認可的共享 Vault（要已解鎖並登入才查得到；查不到就不顯示）
+            if let Ok(s) = open_session(&cfg, &socket)
+                && let Ok(waiting) = s.awaiting_approval()
+                && !waiting.is_empty()
+            {
+                println!("waiting for an owner to approve your new keys (`osv member rekey`); read-only until then:");
+                for v in waiting {
+                    println!("  {}  {}  (owner: {})", v.id, osv::term::safe(&v.meta.name), v.owner());
+                }
             }
             Ok(())
         }
@@ -578,7 +597,6 @@ fn rotate(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, resume: bool,
         if keys.rotation_pending() {
             bail!("a previous rotation did not finish; run `osv rotate --resume` first");
         }
-        Session::with(Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string()), AccountKeys::from_bundle(&keys.to_bundle())?, seen_state(cfg)?)?.ensure_nothing_is_shared()?;
         let new_keys = keys.rotate()?;
         let reg = account::rotate(&keys, new_keys, &pw, KdfParams::default(), stored.version + 1)?;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
@@ -609,11 +627,30 @@ fn rotate(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, resume: bool,
     // 搬移：每個 Vault 換新的 Vault Key，每個存活的 Item 用它重新加密。
     let session_keys = AccountKeys::from_bundle(&keys.to_bundle())?;
     let moved = Session::with(Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string()), session_keys, seen_state(cfg)?)
-        .and_then(|s| s.rotate_all());
-    let (vaults, items) = match moved {
+        .and_then(|s| {
+            let n = s.rotate_all()?;
+            let waiting = s.awaiting_approval()?;
+            let shared = s.vaults()?.iter().any(|v| v.is_owner() && v.record.members.len() > 1);
+            let sc = s.share_code()?;
+            Ok((n, waiting.into_iter().map(|v| (v.id, v.meta.name, v.record.signer)).collect::<Vec<_>>(), shared, sc))
+        });
+    let ((vaults, items), waiting, shared_owner, share_code) = match moved {
         Ok(n) => n,
         Err(e) => return Err(e.context("the keys were rotated, but moving your data did not finish. Nothing is lost: run `osv rotate --resume` to continue")),
     };
+    // 別人擁有的共享 Vault：owner 核對我的新指紋並執行 `osv member rekey` 之前，我還需要舊的私鑰才讀得到它。
+    if !waiting.is_empty() {
+        println!("Your data is moved, except for vaults owned by other people. Their owners must approve your new keys first;");
+        println!("until then your old private key is kept (so you can still read them) and you cannot write to them:");
+        for (id, name, owner) in &waiting {
+            println!("  {id}  {}  (owner: {owner})", osv::term::safe(name));
+        }
+        println!("Give each owner your new Share Code, and read your new Fingerprint to them in person or by phone:");
+        println!("  Share Code:  {}", share_code.encode());
+        println!("  Fingerprint: {}", fp(&share_code.fingerprint()));
+        println!("They run `osv member rekey <vault> <share-code>`. When they have, run `osv rotate --resume` to finish.");
+        return Ok(());
+    }
 
     // 收尾：丟掉舊的加密私鑰。
     let (done, clean) = account::finish_rotation(&envelope, version, &pw, secret_key.trim(), recovery_code.trim())?;
@@ -627,6 +664,10 @@ fn rotate(cfg: &Config, socket: &std::path::Path, sheets: &Sheets, resume: bool,
     client.set(session::AGENT_KEY, &clean.to_bundle())?;
     remember_account(cfg, version + 1, &done)?;
     println!("Rotation complete: {vaults} vault(s) moved to new keys, {items} item(s) re-encrypted. Older versions stay readable.");
+    if shared_owner {
+        println!("You own shared vaults: your members now see your new keys as a change. Read your new Fingerprint to each of them");
+        println!("(in person or by phone); they confirm it with `osv invitations accept <vault-id>`:  {}", fp(&share_code.fingerprint()));
+    }
     println!("Other devices: run `osv lock`, then `osv unlock --ask-secret-key` with the new Secret Key.");
     Ok(())
 }
@@ -766,6 +807,19 @@ fn member_cmd(cfg: &Config, socket: &std::path::Path, cmd: MemberCmd) -> Result<
             let version = s.add_member(&v, &share_code, &typed, &role)?;
             println!("Added {} as {role}; the vault is now at version {version}.", sc.entity);
             println!("Tell them to run `osv invitations`. They will be asked to check YOUR fingerprint: {}", fp(&s.share_code()?.fingerprint()));
+        }
+        MemberCmd::Rekey { vault, share_code, fingerprint } => {
+            let v = s.resolve_vault(&vault)?;
+            let sc = crypto::identity::ShareCode::parse(&share_code).context("that is not a valid Share Code (was it copied completely?)")?;
+            println!("{} says they rotated their keys. Their new keys are NOT the ones you verified before:", sc.entity);
+            match s.pinned_fingerprint(&sc.entity) {
+                Some(old) => println!("  you verified:  {}", fp(&old)),
+                None => println!("  (you have not verified this person on this device before)"),
+            }
+            println!("Ask them to read their NEW fingerprint to you in person or by phone, not through this server.");
+            let typed = ask_fingerprint(fingerprint, "Their new fingerprint: ")?;
+            let version = s.rekey_member(&v, &share_code, &typed)?;
+            println!("Approved {}'s new keys for {:?}; the vault is now at version {version}.", sc.entity, osv::term::safe(&v.meta.name));
         }
         MemberCmd::Remove { vault, entity } => {
             let v = s.resolve_vault(&vault)?;

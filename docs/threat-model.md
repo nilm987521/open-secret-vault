@@ -57,7 +57,8 @@ agent 把解開的帳號金鑰放在記憶體，CLI 每次執行時向它取回�
 - **新成員看得到全部歷史**，包括邀請之前的版本。要限制就另建 **Vault** 並複製需要的 **Item**。
 - **未核對指紋就接受**：這是使用者的操作，工具只能強制顯示並要求確認。新裝置沒有釘選，必須重新核對。
 - 成員這一階段不能自行退出，只能由 owner 移除。
-- 非 owner 成員 `osv rotate` 後，共享 **Vault** 要等 owner 核對新指紋並執行 `osv member rekey`；期間舊的 x25519 私鑰留在 bundle 內，`osv status` 列出還在等待的 **Vault**。
+- 非 owner 成員 `osv rotate` 後，共享 **Vault** 要等 owner 核對新指紋並執行 `osv member rekey`；期間舊的 x25519 私鑰留在 bundle 內，`osv status` 列出還在等待的 **Vault**，成員在那些 **Vault** 只能讀、不能寫。全部認可後 `osv rotate --resume` 才丟掉舊私鑰。
+- **外洩的舊簽章金鑰**：輪替（成員被 owner 重新認可，或 owner 自己輪替）時，舊的簽章公鑰會記進 `former_members`，舊金鑰簽的歷史版本才繼續有效。於是外洩的舊簽章金鑰與惡意伺服器串通，同樣可以謊報舊的 `vault_version` 偽造「輪替之前寫的」版本，與被移除者的殘餘風險相同；只有輪替 **Vault Key** 能擋住（舊金鑰簽的、卻只能用舊 **Vault Key** 解開的最新版本會被客戶端拒絕）。
 
 ## 資源限制（F11）
 

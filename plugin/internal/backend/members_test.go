@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -482,5 +484,99 @@ func TestRemovingAMemberRequiresTheRotationPendingFlag(t *testing.T) {
 	}
 	if !loadVault(t, s, vid).RotationPending {
 		t.Fatal("the flag was not stored")
+	}
+}
+
+// rotateAccount 把 entity 已註冊的 Account 換成新的兩把公鑰（模擬該使用者執行了 osv rotate）。
+func rotateAccount(t *testing.T, s logical.Storage, ent string, signingToo bool) *account {
+	t.Helper()
+	var a account
+	if ok, err := getJSON(t.Context(), s, accountStoragePrefix+ent, &a); err != nil || !ok {
+		t.Fatalf("account %s: %v %v", ent, ok, err)
+	}
+	a.PublicKey = dec(t, b64(32, 0x77))
+	if signingToo {
+		pub, _, _ := ed25519.GenerateKey(nil)
+		a.SigningPublicKey = pub
+	}
+	if err := putJSON(t.Context(), s, accountStoragePrefix+ent, &a); err != nil {
+		t.Fatal(err)
+	}
+	return &a
+}
+
+func TestRekeyingAMemberRecordsTheRetiredSigningKey(t *testing.T) {
+	b, s := withTeam(t)
+	old := loadVault(t, s, vid).Members["bob"]
+	rotated := rotateAccount(t, s, "bob", true)
+	rekeyed := func() map[string]vaultMember {
+		ms := roster(t, b, s, vid)
+		m := ms["bob"]
+		m.PublicKey, m.SigningPublicKey = rotated.PublicKey, rotated.SigningPublicKey
+		ms["bob"] = m
+		return ms
+	}
+	good := formerMember{Entity: "bob", Role: roleWriter, SigningPublicKey: old.SigningPublicKey, RemovedAt: 3}
+	tweak := func(f func(*formerMember)) []formerMember {
+		g := good
+		f(&g)
+		return []formerMember{g}
+	}
+	cases := map[string][]formerMember{
+		"the retired key is not recorded": nil,
+		"wrong signing key":               tweak(func(f *formerMember) { f.SigningPublicKey = rotated.SigningPublicKey }),
+		"wrong role":                      tweak(func(f *formerMember) { f.Role = roleReader }),
+		"wrong removed_at":                tweak(func(f *formerMember) { f.RemovedAt = 2 }),
+		"recorded twice":                  {good, good},
+		"someone who kept their key":      {good, {Entity: "carol", Role: roleReader, SigningPublicKey: loadVault(t, s, vid).Members["carol"].SigningPublicKey, RemovedAt: 3}},
+	}
+	for name, former := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := update(t, b, s, vid, "alice", rekeyed(), former)
+			wantCode(t, err, http.StatusBadRequest)
+		})
+	}
+	// 簽章公鑰沒換，卻多記一筆
+	_, err := update(t, b, s, vid, "alice", roster(t, b, s, vid), []formerMember{good})
+	wantCode(t, err, http.StatusBadRequest)
+	// 名單裡的公鑰必須是他已註冊的（owner 不能替他指定別的）
+	wrongKeys := rekeyed()
+	m := wrongKeys["bob"]
+	m.SigningPublicKey = dec(t, b64(32, 0x55))
+	wrongKeys["bob"] = m
+	_, err = update(t, b, s, vid, "alice", wrongKeys, []formerMember{good})
+	wantCode(t, err, http.StatusBadRequest)
+	if len(loadVault(t, s, vid).FormerMembers) != 0 {
+		t.Fatal("a rejected update changed the record")
+	}
+
+	if _, err := update(t, b, s, vid, "alice", rekeyed(), []formerMember{good}); err != nil {
+		t.Fatalf("a correct re-key was rejected: %v", err)
+	}
+	v := loadVault(t, s, vid)
+	if len(v.Members) != 3 || len(v.FormerMembers) != 1 || !bytes.Equal(v.Members["bob"].SigningPublicKey, rotated.SigningPublicKey) {
+		t.Fatalf("unexpected record after re-key: %+v", v)
+	}
+	if got := listVaults(t, b, s, "bob"); len(got) != 1 {
+		t.Fatalf("a re-keyed member must keep access: %v", got)
+	}
+	// 之後可以再換一次：每次都記下當時名單裡的那一把
+	again := rotateAccount(t, s, "bob", true)
+	ms := roster(t, b, s, vid)
+	m = ms["bob"]
+	m.PublicKey, m.SigningPublicKey = again.PublicKey, again.SigningPublicKey
+	ms["bob"] = m
+	second := formerMember{Entity: "bob", Role: roleWriter, SigningPublicKey: rotated.SigningPublicKey, RemovedAt: 4}
+	if _, err := update(t, b, s, vid, "alice", ms, []formerMember{good, second}); err != nil {
+		t.Fatalf("a second re-key was rejected: %v", err)
+	}
+	// 只換 x25519 公鑰、簽章公鑰沒變：不需要記錄
+	rotateAccount(t, s, "carol", false)
+	ms = roster(t, b, s, vid)
+	cm := ms["carol"]
+	cm.PublicKey = dec(t, b64(32, 0x77))
+	ms["carol"] = cm
+	if _, err := update(t, b, s, vid, "alice", ms, []formerMember{good, second}); err != nil {
+		t.Fatalf("an encryption-key-only change must not need a record: %v", err)
 	}
 }

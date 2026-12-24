@@ -228,28 +228,69 @@ pub fn open(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault,
     Ok(OpenedVault { key: vk, older, meta, hash: sign::sha256(&msg), generation, needs_rotation: generation != 0 || idx != 0, version: rec.version })
 }
 
-/// 輪替：換新的 Vault Key，metadata 重新加密，包裝給新公鑰，舊 Vault Key 以新的加密後留在歷史裡。
-/// 回傳的紀錄版本為 `opened.version + 1`，由新的簽章金鑰簽署。
-pub fn rotate(new_keys: &AccountKeys, entity: &str, vault_id: &str, opened: &OpenedVault) -> Result<SignedVault> {
+/// 帳號金鑰輪替時搬移一個自己擁有的 Vault：換新的 Vault Key，metadata 重新加密，
+/// 自己的名單項目換成新的兩把公鑰，其他成員用名單裡他們的公鑰重新包裝，
+/// 舊 Vault Key 以新的加密後留在歷史裡。自己舊的簽章公鑰記進 `former_members`，
+/// 成員才驗證得了舊金鑰簽的歷史版本。名單與被移除者的紀錄原樣保留。
+/// 回傳的紀錄版本為 `rec.version + 1`，由新的簽章金鑰簽署。
+pub fn rotate(new_keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, opened: &OpenedVault) -> Result<SignedVault> {
+    let owner = rec.owner(vault_id)?;
+    if owner.entity != entity {
+        bail!("only the owner of a vault can move it to new keys");
+    }
+    let old_signing = owner.signing_public_key.clone();
     let vk = SymmetricKey::generate()?;
-    let enc = aead::encrypt(&vk, &aad_meta(vault_id), &serde_json::to_vec(&opened.meta)?)?;
-    let wrapped = wrap::wrap_key(&new_keys.public_key(), &aad_key(vault_id), &vk)?;
+    let mut v = rec.clone();
+    v.version += 1;
+    v.encrypted_metadata = aead::encrypt(&vk, &aad_meta(vault_id), &serde_json::to_vec(&opened.meta)?)?;
+    for m in &mut v.members {
+        if m.entity == entity {
+            m.public_key = new_keys.public_key().to_bytes().to_vec();
+            m.signing_public_key = new_keys.verifying_key().to_bytes().to_vec();
+        }
+        let to = wrap::PublicKey::from_bytes(&m.public_key)?;
+        m.wrapped_vault_key = wrap::wrap_key(&to, &aad_key(vault_id), &vk)?;
+    }
+    if old_signing != new_keys.verifying_key().to_bytes() {
+        v.former_members.push(FormerMember { entity: entity.into(), role: ROLE_OWNER.into(), signing_public_key: old_signing, removed_at: v.version });
+    }
     let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(32 * (1 + opened.older.len())));
     raw.extend_from_slice(opened.key.as_bytes());
     for k in &opened.older {
         raw.extend_from_slice(k.as_bytes());
     }
-    let mut v = SignedVault {
-        version: opened.version + 1,
-        encrypted_metadata: enc,
-        members: vec![owner_member(new_keys, entity, wrapped)],
-        former_members: vec![],
-        key_history: aead::encrypt(&vk, &aad_history(vault_id), &raw)?,
-        rotation_pending: false,
-        signer: entity.into(),
-        signature: vec![],
-    };
+    v.key_history = aead::encrypt(&vk, &aad_history(vault_id), &raw)?;
+    v.signer = entity.into();
     v.signature = new_keys.signing.sign(&v.message(vault_id)).to_vec();
+    Ok(v)
+}
+
+/// owner 重新認可一位輪替過帳號金鑰的成員：名單裡換成他的新公鑰，Vault Key 以新公鑰重新包裝，
+/// 他舊的簽章公鑰記進 `former_members`（`removed_at` 是新的 Vault 版本），他之前寫的版本才驗證得了。
+/// 呼叫端必須已經讓使用者核對過 `new` 的 Fingerprint。
+pub fn rekey_member(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, vault_key: &SymmetricKey, new: &ShareCode) -> Result<SignedVault> {
+    if rec.owner(vault_id)?.entity != entity {
+        bail!("only the owner of a vault can change its members");
+    }
+    let cur = rec.member(&new.entity).ok_or_else(|| anyhow::anyhow!("{} is not a member of this vault", new.entity))?.clone();
+    if new.entity == entity {
+        bail!("you cannot re-key yourself here");
+    }
+    if cur.public_key == new.public_key && cur.signing_public_key == new.signing_public_key {
+        bail!("{} is already using these keys in this vault; nothing to approve", new.entity);
+    }
+    let to = wrap::PublicKey::from_bytes(&new.public_key)?;
+    let mut v = rec.clone();
+    v.version += 1;
+    let m = v.members.iter_mut().find(|m| m.entity == new.entity).expect("member exists");
+    m.public_key = new.public_key.to_vec();
+    m.signing_public_key = new.signing_public_key.to_vec();
+    m.wrapped_vault_key = wrap::wrap_key(&to, &aad_key(vault_id), vault_key)?;
+    if cur.signing_public_key != new.signing_public_key {
+        v.former_members.push(FormerMember { entity: cur.entity, role: cur.role, signing_public_key: cur.signing_public_key, removed_at: v.version });
+    }
+    v.signer = entity.into();
+    v.signature = keys.signing.sign(&v.message(vault_id)).to_vec();
     Ok(v)
 }
 
@@ -510,7 +551,7 @@ mod tests {
         assert!(pending.needs_rotation && pending.generation == 1);
         assert_eq!(pending.key.as_bytes(), o1.key.as_bytes());
 
-        let v2 = rotate(&new_keys, "me", &id, &pending).unwrap();
+        let v2 = rotate(&new_keys, "me", &id, &v1, &pending).unwrap();
         assert_eq!(v2.version, 2);
         let o2 = open(&new_keys, "me", &id, &v2).unwrap();
         assert!(!o2.needs_rotation && o2.generation == 0);
@@ -523,7 +564,7 @@ mod tests {
         assert!(open(&old_keys, "me", &id, &v2).is_err());
         // 歷史再輪替一次：兩把舊的都在
         let newer = new_keys.rotate().unwrap();
-        let v3 = rotate(&newer, "me", &id, &open(&newer, "me", &id, &v2).unwrap()).unwrap();
+        let v3 = rotate(&newer, "me", &id, &v2, &open(&newer, "me", &id, &v2).unwrap()).unwrap();
         let o3 = open(&newer, "me", &id, &v3).unwrap();
         assert_eq!(o3.older.len(), 2);
         assert_eq!(o3.older[1].as_bytes(), o1.key.as_bytes());
@@ -544,9 +585,10 @@ mod tests {
     fn a_swapped_key_history_is_detected() {
         let k = keys();
         let id = new_id().unwrap();
-        let o = open(&k, "me", &id, &create(&k, "me", &id, "P").unwrap()).unwrap();
+        let v0 = create(&k, "me", &id, "P").unwrap();
+        let o = open(&k, "me", &id, &v0).unwrap();
         let nk = k.rotate().unwrap();
-        let mut v = rotate(&nk, "me", &id, &o).unwrap();
+        let mut v = rotate(&nk, "me", &id, &v0, &o).unwrap();
         v.key_history[0] ^= 1;
         assert!(open(&nk, "me", &id, &v).is_err(), "history is covered by the signature");
     }
@@ -657,5 +699,72 @@ mod tests {
         forged.signer = "bob".into();
         forged.signature = bob.signing.sign(&forged.message(&id)).to_vec();
         assert!(super::open(&bob, "bob", &id, &forged, &PinStatus::Matches).is_err(), "not signed by the owner");
+    }
+
+    #[test]
+    fn an_owner_rotation_keeps_the_members_and_records_the_retired_signing_key() {
+        let (old, bob) = (keys(), keys());
+        let id = new_id().unwrap();
+        let v = create(&old, "owner", &id, "Shared").unwrap();
+        let o = open(&old, "owner", &id, &v).unwrap();
+        let sc = ShareCode::new("bob", &bob.public_key(), &bob.verifying_key()).unwrap();
+        let v = add_member(&old, "owner", &id, &v, &o.key, &sc, ROLE_WRITER).unwrap();
+        let new = old.rotate().unwrap();
+        let pending = open(&new, "owner", &id, &v).unwrap();
+        let v2 = rotate(&new, "owner", &id, &v, &pending).unwrap();
+        assert_eq!(v2.version, v.version + 1);
+        assert_eq!(v2.members.len(), 2, "members are kept");
+        // owner 的金鑰換了：Bob 手上的釘選是舊的，核對新指紋之前不能解開
+        let stale = PinStatus::Changed(crate::seen::Pin { public_key: old.public_key().to_bytes(), signing_public_key: old.verifying_key().to_bytes() });
+        assert!(super::open(&bob, "bob", &id, &v2, &stale).is_err());
+        // owner 自己名單裡的公鑰換成新的，舊的簽章公鑰留在 former_members
+        let me = v2.member("owner").unwrap();
+        assert_eq!(me.signing_public_key, new.verifying_key().to_bytes().to_vec());
+        assert_eq!(v2.former_members.len(), 1);
+        assert_eq!((v2.former_members[0].entity.as_str(), v2.former_members[0].removed_at), ("owner", v2.version));
+        assert_eq!(v2.former_members[0].signing_public_key, old.verifying_key().to_bytes().to_vec());
+        // 舊簽章金鑰簽的版本，之後仍然驗證得了
+        assert!(signer_keys(&v2, "owner", v.version).unwrap().contains(&old.verifying_key()));
+        assert!(signer_keys(&v2, "owner", v2.version).unwrap().iter().all(|k| *k != old.verifying_key()));
+        // Bob 核對並釘選了新的 owner 金鑰之後，讀得到同一把新的 Vault Key，舊的也在歷史裡
+        let owner_new = open(&new, "owner", &id, &v2).unwrap();
+        let ob = super::open(&bob, "bob", &id, &v2, &PinStatus::Matches).unwrap();
+        assert_eq!(ob.key.as_bytes(), owner_new.key.as_bytes());
+        assert_ne!(ob.key.as_bytes(), o.key.as_bytes());
+        assert_eq!(ob.older.len(), 1);
+    }
+
+    #[test]
+    fn rekeying_a_member_swaps_keys_rewraps_and_retires_the_old_signing_key() {
+        let (owner, old_bob) = (keys(), keys());
+        let id = new_id().unwrap();
+        let v = create(&owner, "owner", &id, "Shared").unwrap();
+        let o = open(&owner, "owner", &id, &v).unwrap();
+        let sc = ShareCode::new("bob", &old_bob.public_key(), &old_bob.verifying_key()).unwrap();
+        let v = add_member(&owner, "owner", &id, &v, &o.key, &sc, ROLE_WRITER).unwrap();
+        let new_bob = old_bob.rotate().unwrap();
+        let new_sc = ShareCode::new("bob", &new_bob.public_key(), &new_bob.verifying_key()).unwrap();
+        let v2 = rekey_member(&owner, "owner", &id, &v, &o.key, &new_sc).unwrap();
+        assert_eq!(v2.version, v.version + 1);
+        let bob = v2.member("bob").unwrap();
+        assert_eq!((bob.role.as_str(), bob.public_key.clone()), (ROLE_WRITER, new_sc.public_key.to_vec()));
+        assert_eq!(v2.former_members.len(), 1);
+        assert_eq!(v2.former_members[0].signing_public_key, old_bob.verifying_key().to_bytes().to_vec());
+        // 新金鑰解得開同一把 Vault Key；舊的 x25519 私鑰解不開新的包裝
+        let k = wrap::unwrap_key(&new_bob.encryption, &aad_key(&id), &bob.wrapped_vault_key).unwrap();
+        assert_eq!(k.as_bytes(), o.key.as_bytes());
+        assert!(wrap::unwrap_key(&old_bob.encryption, &aad_key(&id), &bob.wrapped_vault_key).is_err());
+        // 舊金鑰簽的歷史版本仍然有效，新的版本要用新金鑰
+        assert!(signer_keys(&v2, "bob", v.version).unwrap().contains(&old_bob.verifying_key()));
+        assert_eq!(signer_keys(&v2, "bob", v2.version).unwrap(), vec![new_bob.verifying_key()]);
+        // 簽章涵蓋整份名單
+        let mut t = v2.clone();
+        t.former_members.clear();
+        assert!(open(&owner, "owner", &id, &t).is_err());
+        // 不能重複認可、不能認可非成員、非 owner 不能做
+        assert!(rekey_member(&owner, "owner", &id, &v2, &o.key, &new_sc).is_err());
+        let stranger = ShareCode::new("zed", &new_bob.public_key(), &new_bob.verifying_key()).unwrap();
+        assert!(rekey_member(&owner, "owner", &id, &v2, &o.key, &stranger).is_err());
+        assert!(rekey_member(&new_bob, "bob", &id, &v, &o.key, &new_sc).is_err());
     }
 }

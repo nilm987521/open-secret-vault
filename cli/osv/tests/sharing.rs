@@ -507,21 +507,6 @@ fn an_item_claiming_a_newer_vault_than_exists_is_rejected() {
 }
 
 #[test]
-fn rotating_keys_is_refused_up_front_while_a_vault_is_shared() {
-    let srv = Server::new();
-    let (alice, vid, _) = alice_with_vault(&srv);
-    alice.session().ensure_nothing_is_shared().unwrap();
-    let bob = srv.user("bob");
-    invite(&alice, &vid, &bob, "reader");
-    let e = err(alice.session().ensure_nothing_is_shared());
-    assert!(e.contains("shared") && e.contains("nothing was changed"), "{e}");
-    // 接受前後對 bob 也一樣：他是別人 Vault 的成員
-    accept(&bob, &alice, &vid);
-    assert!(err(bob.session().ensure_nothing_is_shared()).contains("shared"));
-    let _ = vault::MAX_MEMBERS;
-}
-
-#[test]
 fn an_invitation_the_owner_did_not_sign_is_not_shown() {
     let srv = Server::new();
     let (alice, vid, _) = alice_with_vault(&srv);
@@ -729,4 +714,208 @@ fn after_the_key_is_rotated_a_forged_version_under_the_old_key_is_rejected() {
     let latest = sa.resolve_item(&va, &iid).unwrap();
     add_signed_item(&srv, &va, &iid, Forgery { who: &bob, key: &va.key, version: latest.version + 1, vault_version: va.version, prev: &latest.hash, password: "late" });
     assert!(err(alice.fresh_session().resolve_item(&alice.fresh_session().resolve_vault(&vid).unwrap(), &iid)).contains("after their removal"));
+}
+
+impl User {
+    /// 這個使用者執行了 `osv rotate` 的帳號金鑰部分：新的兩把金鑰（舊的 x25519 私鑰還留在 `legacy`），伺服器上註冊的公鑰也換了。
+    fn rotate_account(&mut self, srv: &Server) {
+        let mut st = srv.store.lock().unwrap();
+        let version = st.accounts[&self.entity]["version"].as_u64().unwrap() + 1;
+        let new = self.keys.rotate().unwrap();
+        let reg = account::rotate(&self.keys, new, "correct horse battery", fast(), version).unwrap();
+        let mut acct = serde_json::to_value(&reg.envelope).unwrap();
+        acct["version"] = version.into();
+        acct["entity_id"] = self.entity.clone().into();
+        st.accounts.insert(self.entity.clone(), acct);
+        self.keys = reg.keys;
+    }
+    /// 全部 Vault 都被 owner 重新認可之後：丟掉舊的 x25519 私鑰。
+    fn finish_rotation(&mut self) {
+        self.keys = self.keys.without_legacy().unwrap();
+    }
+}
+
+fn rekey(owner: &User, vid: &str, member: &User) {
+    let s = owner.session();
+    let v = s.resolve_vault(vid).unwrap();
+    s.rekey_member(&v, &member.share_code(), &member.fingerprint()).unwrap();
+}
+
+#[test]
+fn a_member_who_rotated_reads_but_cannot_write_until_the_owner_approves() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let mut bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let sb = bob.session();
+    let vb = sb.resolve_vault(&vid).unwrap();
+    let bobs = sb.create_item(&vb, &item("by-bob", "old-key-pw")).unwrap();
+    drop(sb);
+
+    bob.rotate_account(&srv);
+    // 舊的 x25519 私鑰還在（legacy），所以讀得到；但名單裡還是舊的公鑰，owner 還沒認可
+    let sb = bob.session();
+    let waiting = sb.awaiting_approval().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, vid);
+    let vb = sb.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sb.resolve_item(&vb, &iid).unwrap()), "v2");
+    assert_eq!(password_of(&sb.resolve_item(&vb, &bobs).unwrap()), "old-key-pw", "my own earlier version verifies with my retired key");
+    // 寫入被擋下：用新金鑰簽的東西，其他人驗證不過
+    let e = err(sb.create_item(&vb, &item("x", "y")));
+    assert!(e.contains("approved") && e.contains("member rekey"), "{e}");
+    assert!(err(sb.update_item(&vb, &iid, &sb.resolve_item(&vb, &iid).unwrap(), item("db", "z"))).contains("approved"));
+    // 帳號輪替的搬移步驟不碰別人的 Vault
+    assert_eq!(sb.rotate_all().unwrap(), (0, 0));
+    // owner 這一側什麼都沒變，仍讀得到 bob 的版本
+    let sa = alice.session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sa.resolve_item(&va, &bobs).unwrap()), "old-key-pw");
+}
+
+#[test]
+fn the_owner_approves_new_keys_only_after_the_new_fingerprint_is_confirmed() {
+    let srv = Server::new();
+    let (alice, vid, _) = alice_with_vault(&srv);
+    let mut bob = srv.user("bob");
+    let mallory = srv.user("mallory");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let old_fp = alice.session().pinned_fingerprint("bob").unwrap();
+    bob.rotate_account(&srv);
+
+    let s = alice.session();
+    let v = s.resolve_vault(&vid).unwrap();
+    // 指紋輸入的是別人的、或是舊的：都不行，什麼都不改
+    for wrong in [mallory.fingerprint(), identity::format_fingerprint(&old_fp)] {
+        let e = err(s.rekey_member(&v, &bob.share_code(), &wrong));
+        assert!(e.contains("does not match"), "{e}");
+    }
+    assert_eq!(srv.store.lock().unwrap().vaults[&vid]["version"], v.version);
+    // 還沒換金鑰的人沒有東西可認可
+    let carol = srv.user("carol");
+    invite(&alice, &vid, &carol, "reader");
+    let v = s.resolve_vault(&vid).unwrap();
+    assert!(err(s.rekey_member(&v, &carol.share_code(), &carol.fingerprint())).contains("nothing to approve"));
+    assert!(err(s.rekey_member(&v, &mallory.share_code(), &mallory.fingerprint())).contains("not a member"));
+    // 非 owner 不能認可
+    accept(&carol, &alice, &vid);
+    assert!(err(carol.session().rekey_member(&carol.session().resolve_vault(&vid).unwrap(), &bob.share_code(), &bob.fingerprint())).contains("only the owner"));
+
+    // 輸入對的新指紋：認可，釘選換成新的
+    s.rekey_member(&v, &bob.share_code(), &bob.fingerprint()).unwrap();
+    let new_fp = alice.session().pinned_fingerprint("bob").unwrap();
+    assert_ne!(new_fp, old_fp);
+    assert_eq!(identity::format_fingerprint(&new_fp), bob.fingerprint());
+}
+
+#[test]
+fn after_approval_the_member_reads_and_writes_with_the_new_keys_and_history_still_verifies() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let mut bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let sb = bob.session();
+    let before = sb.create_item(&sb.resolve_vault(&vid).unwrap(), &item("before", "pw-0")).unwrap();
+    drop(sb);
+
+    bob.rotate_account(&srv);
+    rekey(&alice, &vid, &bob);
+    assert!(bob.session().awaiting_approval().unwrap().is_empty());
+    // `osv rotate --resume`：自己寫的、最新版本還是舊金鑰簽的 Item，用新金鑰重簽
+    assert_eq!(bob.session().rotate_all().unwrap(), (0, 1));
+    assert_eq!(bob.session().rotate_all().unwrap(), (0, 0), "nothing left to re-sign");
+    bob.finish_rotation(); // 舊的 x25519 私鑰丟掉：新的包裝仍然讀得到
+    let sb = bob.session();
+    let vb = sb.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sb.resolve_item(&vb, &iid).unwrap()), "v2");
+    let after = sb.create_item(&vb, &item("after", "pw-1")).unwrap();
+    sb.update_item(&vb, &before, &sb.resolve_item(&vb, &before).unwrap(), item("before", "pw-2")).unwrap();
+    // owner 驗證得了：舊金鑰簽的第 1 版、新金鑰簽的第 2 版，都在同一條鏈上
+    let sa = alice.session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sa.resolve_item(&va, &after).unwrap()), "pw-1");
+    assert_eq!(password_of(&sa.resolve_item(&va, &before).unwrap()), "pw-2");
+    assert_eq!(password_of(&sa.item_version(&va, &before, 1).unwrap().unwrap()), "pw-0");
+    assert_eq!(sa.verify_vault(&va).unwrap(), (3, 6));
+    assert_eq!(sb.verify_vault(&vb).unwrap().0, 3);
+    // 再輪替一次、再認可一次：三代金鑰簽的版本都驗證得了
+    drop((sb, sa));
+    bob.rotate_account(&srv);
+    rekey(&alice, &vid, &bob);
+    assert_eq!(bob.session().rotate_all().unwrap(), (0, 2), "both of his items are re-signed with the newest key");
+    let sb = bob.session();
+    let vb = sb.resolve_vault(&vid).unwrap();
+    sb.update_item(&vb, &after, &sb.resolve_item(&vb, &after).unwrap(), item("after", "pw-3")).unwrap();
+    let sa = alice.session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    assert_eq!(va.record.former_members.len(), 2, "one retired signing key per approval");
+    assert_eq!(sa.verify_vault(&va).unwrap(), (3, 9));
+    assert_eq!(password_of(&sa.resolve_item(&va, &after).unwrap()), "pw-3");
+}
+
+#[test]
+fn a_stolen_old_signing_key_cannot_write_as_the_member_after_approval() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let mut bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let old_signing = AccountKeys::from_bundle(&bob.keys.to_bundle()).unwrap();
+    bob.rotate_account(&srv);
+    rekey(&alice, &vid, &bob);
+
+    // 外洩的舊簽章金鑰：誠實申報目前的 vault_version 時，簽章不再被接受
+    let sa = alice.fresh_session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    let latest = sa.resolve_item(&va, &iid).unwrap();
+    let env = osv::item::seal(&va.key, &vid, &iid, latest.version + 1, &item("db", "evil")).unwrap();
+    let msg = crypto::sign::item_message(&crypto::sign::ItemRecord {
+        vault_id: &vid, item_id: &iid, version: latest.version + 1, vault_version: va.version, prev_hash: &latest.hash, envelope: &env, deleted: false, signer: "bob",
+    });
+    srv.store.lock().unwrap().items.get_mut(&(vid.clone(), iid.clone())).unwrap().push(json!({
+        "version": latest.version + 1, "vault_version": va.version, "envelope": BASE64.encode(&env), "deleted": false,
+        "prev_hash": BASE64.encode(&latest.hash), "signature": BASE64.encode(&old_signing.signing.sign(&msg)), "signer": "bob"}));
+    assert!(err(alice.fresh_session().resolve_item(&alice.fresh_session().resolve_vault(&vid).unwrap(), &iid)).contains("invalid signature"));
+}
+
+#[test]
+fn an_owner_who_rotated_is_reverified_by_the_members_and_old_history_still_verifies() {
+    let srv = Server::new();
+    let (mut alice, vid, iid) = alice_with_vault(&srv);
+    let bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let old_fp = alice.fingerprint();
+    let old_key = bob.session().resolve_vault(&vid).unwrap().key;
+
+    alice.rotate_account(&srv);
+    let sa = alice.session();
+    let (vaults, items) = sa.rotate_all().unwrap();
+    assert_eq!((vaults, items), (1, 1));
+    assert!(sa.awaiting_approval().unwrap().is_empty());
+    let va = sa.resolve_vault(&vid).unwrap();
+    assert_eq!(va.record.members.len(), 2, "members are kept");
+    assert_eq!(va.record.former_members.len(), 1, "the retired signing key is recorded");
+    assert_ne!(va.key.as_bytes(), old_key.as_bytes());
+    assert_eq!(sa.verify_vault(&va).unwrap(), (1, 3), "versions signed by the old key still verify");
+
+    // bob 看到的是「owner 的金鑰變了」的警告，不是靜默接受
+    let inv = only_invitation(&bob);
+    assert_eq!(inv.owner, "alice");
+    assert_eq!(identity::format_fingerprint(&identity::fingerprint(&inv.previously_pinned.as_ref().unwrap().public_key, &inv.previously_pinned.as_ref().unwrap().signing_public_key)), old_fp);
+    assert!(bob.session().vaults().unwrap().is_empty());
+    let e = err(bob.session().accept_invitation(&vid, &old_fp));
+    assert!(e.contains("does not match"), "the old fingerprint must not re-approve the new keys: {e}");
+    // 核對新指紋之後重新接受：讀得到新的 Vault Key 與全部歷史
+    let v = bob.session().accept_invitation(&vid, &alice.fingerprint()).unwrap();
+    assert_eq!(v.older.len(), 1);
+    let sb = bob.session();
+    let vb = sb.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sb.resolve_item(&vb, &iid).unwrap()), "v2");
+    assert_eq!(password_of(&sb.item_version(&vb, &iid, 1).unwrap().unwrap()), "v1");
+    assert_eq!(sb.verify_vault(&vb).unwrap(), (1, 3));
+    sb.create_item(&vb, &item("bob-after", "x")).unwrap();
 }
