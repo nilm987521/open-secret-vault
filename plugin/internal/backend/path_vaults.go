@@ -77,6 +77,9 @@ func (b *osvBackend) pathVault() *framework.Path {
 			"wrapped_vault_key":  {Type: framework.TypeString, Description: "以建立者公鑰包裝的 Vault Key（base64）；僅建立時使用。"},
 			"expected_version":   {Type: framework.TypeInt, Description: "更新或刪除時必填，必須等於目前的 version。"},
 			"key_history":        {Type: framework.TypeString, Description: "以目前 Vault Key 加密的舊 Vault Key 清單（base64）；輪替時使用。"},
+			"members":            {Type: framework.TypeSlice, Description: "完整的新成員名單（owner 簽章）：每項有 entity、role、wrapped_vault_key、public_key、signing_public_key；更新時使用。"},
+			"former_members":     {Type: framework.TypeSlice, Description: "完整的 former_members（只增不減）；變更成員名單時使用，預設不變。"},
+			"rotation_pending":   {Type: framework.TypeBool, Description: "有成員被移除後尚未輪替 Vault Key。"},
 			"signature":          signatureField,
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
@@ -148,18 +151,18 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		if err != nil {
 			return badRequest(err.Error())
 		}
-		owned, err := req.Storage.List(ctx, "memberships/"+ent+"/")
+		owned, _, err := countMemberships(ctx, req.Storage, ent)
 		if err != nil {
 			return nil, err
 		}
-		if len(owned) >= maxVaultsPerEntity {
+		if owned >= maxVaultsPerEntity {
 			return nil, tooMany("vaults per account", int64(maxVaultsPerEntity))
 		}
 		v = &vault{
 			Version:  1,
 			Metadata: meta,
 			Members: map[string]vaultMember{ent: {
-				Role: "owner", WrappedVaultKey: wk, PublicKey: acct.PublicKey, SigningPublicKey: acct.SigningPublicKey,
+				Role: roleOwner, WrappedVaultKey: wk, PublicKey: acct.PublicKey, SigningPublicKey: acct.SigningPublicKey,
 			}},
 			Signer:      ent,
 			CreatedTime: now,
@@ -171,7 +174,7 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
 			return nil, err
 		}
-		if err := req.Storage.Put(ctx, &logical.StorageEntry{Key: membershipKey(ent, vid), Value: []byte{}}); err != nil {
+		if err := putMembership(ctx, req.Storage, ent, vid, indexOwned); err != nil {
 			return nil, err
 		}
 		return vaultResponse(v, ent), nil
@@ -182,7 +185,7 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	if !ok {
 		return nil, logical.ErrPermissionDenied
 	}
-	if m.Role != "owner" {
+	if m.Role != roleOwner {
 		return nil, logical.ErrPermissionDenied
 	}
 	if !hasExp {
@@ -192,6 +195,36 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		return nil, conflict("version conflict: current version is %d", v.Version)
 	}
 	v.Metadata = meta
+	// 成員名單變更：owner 簽章的完整新名單，連同被移除者的紀錄。
+	var change *memberChange
+	if list, has, err := sliceOfMaps(d, "members"); err != nil {
+		return nil, err
+	} else if has {
+		if _, both := d.GetOk("wrapped_vault_key"); both {
+			return badRequest("wrapped_vault_key cannot be combined with members; put the new wrapped key in the member list")
+		}
+		members, err := parseMembers(list)
+		if err != nil {
+			return nil, err
+		}
+		former := v.FormerMembers
+		if fl, hasFormer, err := sliceOfMaps(d, "former_members"); err != nil {
+			return nil, err
+		} else if hasFormer {
+			if former, err = parseFormer(fl); err != nil {
+				return nil, err
+			}
+		}
+		if change, err = b.checkMemberChange(ctx, req.Storage, v, ent, members, former); err != nil {
+			return nil, err
+		}
+		v.Members, v.FormerMembers = members, former
+	} else if _, hasFormer := d.GetOk("former_members"); hasFormer {
+		return badRequest("former_members can only change together with members")
+	}
+	if rp, ok := d.GetOk("rotation_pending"); ok {
+		v.RotationPending = rp.(bool)
+	}
 	// 輪替：換掉自己的包裝金鑰，並附上舊 Vault Key 的歷史。兩者都在簽章內。
 	if _, rotating := d.GetOk("wrapped_vault_key"); rotating {
 		wk, err := decodeB64(d, "wrapped_vault_key", maxBlobLen)
@@ -216,8 +249,24 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 		return nil, err
 	}
 	v.UpdatedTime = now
+	if change != nil {
+		// 先加索引再存名單：中途失敗時多出的索引只會讓 LIST 看到一個讀不了的 Vault（403），重試即可補齊。
+		for _, added := range change.added {
+			if err := putMembership(ctx, req.Storage, added, vid, indexJoined); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := putJSON(ctx, req.Storage, vaultKey(vid), v); err != nil {
 		return nil, err
+	}
+	if change != nil {
+		// 存好之後成員已經失去存取（memberOf 看的是名單）；索引只是清單，清理失敗不影響安全。
+		for _, removed := range change.removed {
+			if err := req.Storage.Delete(ctx, membershipKey(removed, vid)); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return vaultResponse(v, ent), nil
 }
@@ -237,7 +286,7 @@ func (b *osvBackend) vaultDelete(ctx context.Context, req *logical.Request, d *f
 	if err != nil {
 		return nil, err
 	}
-	if v.Members[ent].Role != "owner" {
+	if v.Members[ent].Role != roleOwner {
 		return nil, logical.ErrPermissionDenied
 	}
 	exp, hasExp := d.GetOk("expected_version")

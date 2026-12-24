@@ -62,11 +62,11 @@ func TestItemVersionRecordsTheVaultVersionItWasSignedUnder(t *testing.T) {
 		t.Fatalf("vault_version not recorded: %v", r.Data)
 	}
 
-	// 簽的是 vault_version 1，送出時謊報 2：簽章不符
+	// 簽的是 vault_version 2，送出時說是 1：簽章不符
 	var head itemHead
 	getJSON(t.Context(), s, itemHeadKey(vid, iid), &head)
 	_, err = rawReq(b, s, logical.UpdateOperation, "alice", path, map[string]interface{}{
-		"envelope": b64(50, 4), "expected_version": 1, "vault_version": 2, "prev_hash": base64.StdEncoding.EncodeToString(head.RecordHash),
-		"signature": sigB64(key, itemMessage(vid, iid, 2, 1, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))})
+		"envelope": b64(50, 4), "expected_version": 1, "vault_version": 1, "prev_hash": base64.StdEncoding.EncodeToString(head.RecordHash),
+		"signature": sigB64(key, itemMessage(vid, iid, 2, 2, head.RecordHash, dec(t, b64(50, 4)), false, "alice"))})
 	wantCode(t, err, http.StatusForbidden)
 }

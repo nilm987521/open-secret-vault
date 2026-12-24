@@ -136,9 +136,13 @@ func (b *osvBackend) pathItemVersions() *framework.Path {
 
 // appendVersion 在持有 vault 鎖的情況下檢查 expected_version 並新增一個版本。
 func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vid, iid string, d *framework.FieldData, deleted bool) (*itemVersion, error) {
-	_, ent, err := b.memberOf(ctx, req, vid)
+	v, ent, err := b.memberOf(ctx, req, vid)
 	if err != nil {
 		return nil, err
+	}
+	// 政策檢查：reader 不能寫（含刪除標記）。reader 持有 Vault Key，客戶端也會拒絕他簽的版本。
+	if !canWrite(v.Members[ent].Role) {
+		return nil, logical.ErrPermissionDenied
 	}
 	var head itemHead
 	exists, err := getJSON(ctx, req.Storage, itemHeadKey(vid, iid), &head)
@@ -191,6 +195,9 @@ func (b *osvBackend) appendVersion(ctx context.Context, req *logical.Request, vi
 	vv, ok := d.GetOk("vault_version")
 	if !ok || vv.(int) < 1 {
 		return nil, logical.CodedError(400, "vault_version is required")
+	}
+	if vv.(int) > v.Version {
+		return nil, logical.CodedError(400, "vault_version is ahead of the vault")
 	}
 	pub, err := b.signingKeyOf(ctx, req.Storage, ent)
 	if err != nil {
