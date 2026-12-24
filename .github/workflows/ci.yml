@@ -94,5 +94,6 @@ jobs:
             eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)"
             eval "$(printf "\n" | gnome-keyring-daemon --start --components=secrets)"
             dev/e2e.sh
+            dev/e2e-sharing.sh
             dev/e2e-oidc.sh
           '

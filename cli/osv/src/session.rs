@@ -332,8 +332,8 @@ impl Session {
             None
         };
         let hash = sign::record_hash(&msg);
-        self.seen.borrow_mut().observe_item(&v.id, id, rec.version, &hash, rec.deleted, latest)?;
         if rec.deleted {
+            self.seen.borrow_mut().observe_item(&v.id, id, rec.version, &hash, true, latest)?;
             return Ok((hash, None, generation));
         }
         let (item, used_old_key) = self.open_envelope(v, id, rec.version, &rec.envelope)?;
@@ -342,6 +342,8 @@ impl Session {
         if latest && used_old_key && !v.record.rotation_pending && !self.keys.rotation_pending() && !v.needs_rotation {
             return Err(bad("the latest version is encrypted with a retired vault key although the vault key was rotated; it may have been forged by a former member"));
         }
+        // 全部檢查都過了才記入 Seen-state：被拒絕的偽造版本不會讓之後的真版本被誤認為回滾。
+        self.seen.borrow_mut().observe_item(&v.id, id, rec.version, &hash, false, latest)?;
         Ok((hash, Some(item), generation))
     }
 

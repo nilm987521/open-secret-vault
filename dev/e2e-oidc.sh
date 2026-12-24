@@ -95,6 +95,32 @@ echo "lock drops the token too"
 $B lock >/dev/null
 [[ "$($B status)" == *'openbao token: none'* ]] || fail "token survived lock"
 
+echo "a second person logs in as a different identity"
+mkdir -p "$W/run2" "$W/data2" "$W/cfg2"; chmod 700 "$W/run2"
+u2() { XDG_RUNTIME_DIR="$W/run2" OSV_DATA_DIR="$W/data2" OSV_CONFIG_DIR="$W/cfg2" OSV_KEYRING_SERVICE="$OSV_KEYRING_SERVICE-bob" "$B" "$@"; }
+trap 'secret-tool clear service "$OSV_KEYRING_SERVICE-bob" 2>/dev/null || true; XDG_RUNTIME_DIR="$W/run2" OSV_DATA_DIR="$W/data2" "$B" lock >/dev/null 2>&1 || true; cleanup' EXIT
+u2 login </dev/null >"$W/out4" 2>"$W/err4" &
+PID=$!
+wait_for_url "$W/err4"
+CB=$(python3 oidc_browser.py "$U" "$CB_PREFIX" bob@example.com)
+for _ in $(seq 1 25); do curl -s -o /dev/null "$CB" && break; sleep 0.2; done
+wait $PID || fail "second login failed: $(cat "$W/err4")"
+echo "$PW" | u2 register --password-stdin --kit-path "$W/kit2.txt" --recovery-path "$W/rc2.txt" >/dev/null || fail "second register"
+echo "$PW" | u2 unlock --password-stdin >/dev/null || fail "second unlock"
+$B login </dev/null >"$W/out5" 2>"$W/err5" &
+PID=$!
+wait_for_url "$W/err5"
+CB=$(python3 oidc_browser.py "$U" "$CB_PREFIX")
+for _ in $(seq 1 25); do curl -s -o /dev/null "$CB" && break; sleep 0.2; done
+wait $PID || fail "login again failed: $(cat "$W/err5")"
+echo "$PW" | $B unlock --password-stdin >/dev/null || fail "unlock again"
+SC1=$($B account share-code); SC2=$(u2 account share-code)
+[ "$SC1" != "$SC2" ] || fail "two identities have the same share code"
+[[ "$(u2 vault list)" != *Personal* ]] || fail "the second identity sees the first one's vault"
+u2 vault create Mine >/dev/null || fail "second vault create"
+[[ "$($B vault list)" != *Mine* ]] || fail "the first identity sees the second one's vault"
+u2 lock >/dev/null
+
 echo "environment token still wins (scripts and CI)"
 TOKEN=$(curl -sf -H "X-Vault-Token: root" -X POST "http://127.0.0.1:${OSV_DEV_PORT:-18200}/v1/auth/token/create" -d '{"policies":["osv"],"ttl":"5m"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['auth']['client_token'])")
 [[ "$(OSV_TOKEN=$TOKEN $B status)" == *'from the environment'* ]] || fail "env token not used"

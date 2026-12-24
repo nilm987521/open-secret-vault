@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """模擬使用者在瀏覽器完成 Dex 登入，印出瀏覽器最後被導向的 callback 網址。
 
-用法：oidc_browser.py <auth_url> <callback 網址前綴>
+用法：oidc_browser.py <auth_url> <callback 網址前綴> [登入的 email，預設 admin@example.com]
 auth_url 中的主機是 compose 網路內的 dex:5556；這裡改連 127.0.0.1 並保留 Host 標頭。
 """
 import http.cookiejar, re, sys, urllib.error, urllib.parse, urllib.request
 
 auth_url, prefix = sys.argv[1], sys.argv[2]
+email = sys.argv[3] if len(sys.argv) > 3 else "admin@example.com"
 INTERNAL, LOCAL = "dex:5556", "127.0.0.1:5556"
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,5 +41,5 @@ for _ in range(15):
     if not form:
         sys.exit("unexpected page from the identity provider")
     url = urllib.parse.urljoin(url, form.group(1).replace("&amp;", "&"))
-    data = urllib.parse.urlencode({"login": "admin@example.com", "password": "password"}).encode()
+    data = urllib.parse.urlencode({"login": email, "password": "password"}).encode()
 sys.exit("too many redirects")
