@@ -225,6 +225,10 @@ func (b *osvBackend) vaultWrite(ctx context.Context, req *logical.Request, d *fr
 	if rp, ok := d.GetOk("rotation_pending"); ok {
 		v.RotationPending = rp.(bool)
 	}
+	// 移除成員一定要留下「尚未輪替」的標記：旗標在 owner 的簽章內，之後伺服器拿掉它會被客戶端發現。
+	if change != nil && len(change.removed) > 0 && !v.RotationPending {
+		return badRequest("removing a member requires rotation_pending to be true")
+	}
 	// 輪替：換掉自己的包裝金鑰，並附上舊 Vault Key 的歷史。兩者都在簽章內。
 	if _, rotating := d.GetOk("wrapped_vault_key"); rotating {
 		wk, err := decodeB64(d, "wrapped_vault_key", maxBlobLen)

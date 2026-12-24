@@ -74,11 +74,16 @@ func update(t *testing.T, b logical.Backend, s logical.Storage, id, signer strin
 	next := *cur
 	next.Version++
 	next.Members, next.FormerMembers = ms, former
-	return req(t, b, s, logical.UpdateOperation, signer, "vaults/"+id, map[string]interface{}{
+	body := map[string]interface{}{
 		"encrypted_metadata": b64s(cur.Metadata), "expected_version": cur.Version,
 		"members": membersJSON(ms), "former_members": formerJSON(former),
-		"signature": sigB64(testSigningKey(signer), vaultMessage(id, &next, signer)),
-	})
+	}
+	if len(ms) < len(cur.Members) { // 移除成員時，誠實的客戶端會同時標記尚未輪替
+		next.RotationPending = true
+		body["rotation_pending"] = true
+	}
+	body["signature"] = sigB64(testSigningKey(signer), vaultMessage(id, &next, signer))
+	return req(t, b, s, logical.UpdateOperation, signer, "vaults/"+id, body)
 }
 
 // roster 用 owner 現有的名單加上 extra。
@@ -449,5 +454,33 @@ func TestItemVaultVersionCannotBeAheadOfTheVault(t *testing.T) {
 	wantCode(t, send(0), http.StatusBadRequest)
 	if err := send(1); err != nil { // 舊版本是合法的：寫入當下看到的名單版本
 		t.Fatalf("an older vault_version was rejected: %v", err)
+	}
+}
+
+func TestRemovingAMemberRequiresTheRotationPendingFlag(t *testing.T) {
+	b, s := withTeam(t)
+	bob := loadVault(t, s, vid).Members["bob"]
+	ms := roster(t, b, s, vid)
+	delete(ms, "bob")
+	former := []formerMember{{Entity: "bob", Role: roleWriter, SigningPublicKey: bob.SigningPublicKey, RemovedAt: 3}}
+	cur := loadVault(t, s, vid)
+	next := *cur
+	next.Version++
+	next.Members, next.FormerMembers = ms, former // 旗標維持 false
+	_, err := req(t, b, s, logical.UpdateOperation, "alice", "vaults/"+vid, map[string]interface{}{
+		"encrypted_metadata": b64s(cur.Metadata), "expected_version": cur.Version,
+		"members": membersJSON(ms), "former_members": formerJSON(former),
+		"signature": sigB64(testSigningKey("alice"), vaultMessage(vid, &next, "alice")),
+	})
+	wantCode(t, err, http.StatusBadRequest)
+	if len(loadVault(t, s, vid).Members) != 3 {
+		t.Fatal("a removal without the flag was applied")
+	}
+	// 旗標由 owner 簽章：存下來之後讀得到，後續更新（例如輪替完成後清除）可以改回 false
+	if _, err := update(t, b, s, vid, "alice", ms, former); err != nil {
+		t.Fatal(err)
+	}
+	if !loadVault(t, s, vid).RotationPending {
+		t.Fatal("the flag was not stored")
 	}
 }

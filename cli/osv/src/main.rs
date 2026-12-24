@@ -55,6 +55,13 @@ enum MemberCmd {
     },
     /// 列出成員、角色與各自的 Fingerprint
     List { vault: String },
+    /// 移除成員（只有 owner）。對方立刻讀不到這個 Vault，但他手上的 Vault Key 仍然有效，
+    /// 所以之後請執行 `osv vault rotate-key`
+    Remove {
+        vault: String,
+        /// 成員的 entity ID（見 `osv member list`）
+        entity: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +235,9 @@ enum VaultCmd {
     List,
     /// 建立 Vault
     Create { name: String },
+    /// 輪替單一 Vault 的 Vault Key（只有 owner）：重新包裝給目前的成員、重新加密每個 Item，並清除「尚未輪替」的提醒。
+    /// 移除成員之後執行，被移除的人手上的舊 Vault Key 就解不開之後的內容。中斷後重跑同一個指令即可接續
+    RotateKey { vault: String },
 }
 
 #[derive(Subcommand)]
@@ -699,13 +709,19 @@ fn vault_cmd(cfg: &Config, socket: &std::path::Path, cmd: VaultCmd) -> Result<()
             let (vaults, pending) = s.scan()?;
             for v in vaults {
                 let role = if v.is_owner() { String::new() } else { format!("  [{}]", v.role) };
-                println!("{}  {}{role}", v.id, osv::term::safe(&v.meta.name));
+                let pending = if v.record.rotation_pending { "  (vault key rotation pending)" } else { "" };
+                println!("{}  {}{role}{pending}", v.id, osv::term::safe(&v.meta.name));
             }
             if !pending.is_empty() {
                 eprintln!("{} pending invitation(s); run `osv invitations`", pending.len());
             }
         }
         VaultCmd::Create { name } => println!("{}", s.create_vault(&name)?),
+        VaultCmd::RotateKey { vault } => {
+            let v = s.resolve_vault(&vault)?;
+            let moved = s.rotate_vault_key(&v)?;
+            println!("The Vault Key of {:?} was rotated: {moved} item(s) re-encrypted for the current members. Older versions stay readable.", osv::term::safe(&v.meta.name));
+        }
     }
     Ok(())
 }
@@ -718,6 +734,18 @@ fn ask_fingerprint(given: Option<String>, prompt: &str) -> Result<String> {
         None => {
             eprint!("{prompt}");
             Ok(read_line_stdin()?.to_string())
+        }
+    }
+}
+
+/// 有成員被移除、還沒輪替 Vault Key：每次寫入都提醒，但不阻擋。
+fn remind_rotation(v: &osv::session::VaultInfo) {
+    if v.record.rotation_pending {
+        eprintln!("note: a member was removed from this vault and its key has not been rotated yet; the removed person can still decrypt what you write now.");
+        if v.is_owner() {
+            eprintln!("      Run `osv vault rotate-key {}`.", v.id);
+        } else {
+            eprintln!("      Ask the owner to run `osv vault rotate-key {}`.", v.id);
         }
     }
 }
@@ -738,6 +766,13 @@ fn member_cmd(cfg: &Config, socket: &std::path::Path, cmd: MemberCmd) -> Result<
             let version = s.add_member(&v, &share_code, &typed, &role)?;
             println!("Added {} as {role}; the vault is now at version {version}.", sc.entity);
             println!("Tell them to run `osv invitations`. They will be asked to check YOUR fingerprint: {}", fp(&s.share_code()?.fingerprint()));
+        }
+        MemberCmd::Remove { vault, entity } => {
+            let v = s.resolve_vault(&vault)?;
+            let version = s.remove_member(&v, &entity)?;
+            println!("Removed {entity}; the vault is now at version {version}. They can no longer read it.");
+            println!("They still hold the old Vault Key, so anything they could already see is still theirs, and a malicious server could help them forge new-looking versions.");
+            println!("Run `osv vault rotate-key {}` to cut them off from everything written from now on.", v.id);
         }
         MemberCmd::List { vault } => {
             let v = s.resolve_vault(&vault)?;
@@ -845,6 +880,7 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
         }
         ItemCmd::Create { vault, title, kind, tags, fields } => {
             let v = s.resolve_vault(&vault)?;
+            remind_rotation(&v);
             let mut it = Item::new(&title, &kind)?;
             it.tags = tags;
             for spec in &fields {
@@ -854,6 +890,7 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
         }
         ItemCmd::Edit { vault, item, title, kind, tags, fields, remove } => {
             let v = s.resolve_vault(&vault)?;
+            remind_rotation(&v);
             let base = s.resolve_item(&v, &item)?;
             let mut it = base.item.clone();
             if let Some(t) = title { it.title = t.trim().to_string(); }
@@ -880,6 +917,7 @@ fn item_cmd(cfg: &Config, socket: &std::path::Path, cmd: ItemCmd) -> Result<()> 
                 bail!("refusing to delete without --yes");
             }
             let v = s.resolve_vault(&vault)?;
+            remind_rotation(&v);
             let info = s.resolve_item(&v, &item)?;
             s.delete_item(&v, &info)?;
             println!("deleted (history is kept on the server as encrypted versions)");
@@ -1009,6 +1047,7 @@ fn import_csv(cfg: &Config, socket: &std::path::Path, file: &std::path::Path, va
 
     let s = open_session(cfg, socket)?;
     let v = s.resolve_vault(vault)?;
+    remind_rotation(&v);
     let existing: std::collections::HashSet<_> = if allow_duplicates { Default::default() } else { s.items(&v)?.iter().map(|i| import::dup_key(&i.item)).collect() };
     let (todo, dups): (Vec<_>, Vec<_>) = parsed.rows.iter().partition(|r| !existing.contains(&import::dup_key(&r.item)));
 

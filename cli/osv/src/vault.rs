@@ -286,6 +286,66 @@ pub fn add_member(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &Signed
     Ok(v)
 }
 
+/// owner 移除成員：從名單拿掉，記進 `former_members`（`removed_at` 是新的 Vault 版本），
+/// 並把 `rotation_pending` 設為 true。被移除者手上的 Vault Key 還有效，所以只是「提醒」輪替。
+pub fn remove_member(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, target: &str) -> Result<SignedVault> {
+    let owner = rec.owner(vault_id)?;
+    if owner.entity != entity {
+        bail!("only the owner of a vault can change its members");
+    }
+    if target == owner.entity {
+        bail!("the owner cannot be removed from their own vault");
+    }
+    let gone = rec.member(target).ok_or_else(|| anyhow::anyhow!("{target} is not a member of this vault"))?.clone();
+    let mut v = rec.clone();
+    v.version += 1;
+    v.members.retain(|m| m.entity != target);
+    v.former_members.push(FormerMember { entity: gone.entity, role: gone.role, signing_public_key: gone.signing_public_key, removed_at: v.version });
+    v.rotation_pending = true;
+    v.signer = entity.into();
+    v.signature = keys.signing.sign(&v.message(vault_id)).to_vec();
+    Ok(v)
+}
+
+/// 單一 Vault 的 Vault Key 輪替，第一步：換新的 Vault Key，metadata 重新加密，把新的包裝給每位目前的成員，
+/// 舊 Vault Key 以新的加密後接在 `key_history`。`rotation_pending` 維持為 true，直到 Item 都搬完（`finish_key_rotation`）。
+pub fn rotate_key(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault, opened: &OpenedVault) -> Result<SignedVault> {
+    if rec.owner(vault_id)?.entity != entity {
+        bail!("only the owner of a vault can rotate its key");
+    }
+    let vk = SymmetricKey::generate()?;
+    let mut v = rec.clone();
+    v.version += 1;
+    v.encrypted_metadata = aead::encrypt(&vk, &aad_meta(vault_id), &serde_json::to_vec(&opened.meta)?)?;
+    for m in &mut v.members {
+        let to = wrap::PublicKey::from_bytes(&m.public_key)?;
+        m.wrapped_vault_key = wrap::wrap_key(&to, &aad_key(vault_id), &vk)?;
+    }
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(32 * (1 + opened.older.len())));
+    raw.extend_from_slice(opened.key.as_bytes());
+    for k in &opened.older {
+        raw.extend_from_slice(k.as_bytes());
+    }
+    v.key_history = aead::encrypt(&vk, &aad_history(vault_id), &raw)?;
+    v.rotation_pending = true;
+    v.signer = entity.into();
+    v.signature = keys.signing.sign(&v.message(vault_id)).to_vec();
+    Ok(v)
+}
+
+/// 第三步：Item 都搬完之後清除 `rotation_pending`（版本 + 1，其他原樣）。
+pub fn finish_key_rotation(keys: &AccountKeys, entity: &str, vault_id: &str, rec: &SignedVault) -> Result<SignedVault> {
+    if rec.owner(vault_id)?.entity != entity {
+        bail!("only the owner of a vault can rotate its key");
+    }
+    let mut v = rec.clone();
+    v.version += 1;
+    v.rotation_pending = false;
+    v.signer = entity.into();
+    v.signature = keys.signing.sign(&v.message(vault_id)).to_vec();
+    Ok(v)
+}
+
 /// 為什麼一個簽章者的簽章不被接受。
 #[derive(Debug, PartialEq, Eq)]
 pub enum SignerRefusal {

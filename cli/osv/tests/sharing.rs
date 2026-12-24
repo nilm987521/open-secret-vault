@@ -27,6 +27,8 @@ struct Store {
     accounts: BTreeMap<String, Value>,
     vaults: BTreeMap<String, Value>,
     items: BTreeMap<(String, String), Vec<Value>>,
+    /// 接受這麼多次 Item 寫入之後，之後的 Item 寫入都回 500（模擬搬移到一半中斷）
+    fail_item_puts_after: Option<usize>,
 }
 type Shared = Arc<Mutex<Store>>;
 
@@ -104,6 +106,10 @@ fn handle(st: &mut Store, ent: &str, method: &str, target: &str, body: &Value) -
             }
         }
         ("PUT", ["vaults", vid, "items", iid]) => {
+            if let Some(left) = st.fail_item_puts_after.as_mut() {
+                if *left == 0 { return (500, Value::Null) }
+                *left -= 1;
+            }
             // 誠實外掛：reader 不能寫，vault_version 不能超過目前版本
             match st.vaults.get(*vid).and_then(|v| role_of(v, ent)).as_deref() {
                 Some("owner" | "writer") => {}
@@ -193,6 +199,11 @@ impl User {
     fn session(&self) -> Session {
         let keys = AccountKeys::from_bundle(&self.keys.to_bundle()).unwrap();
         Session::with(Api::new(&self.addr, "osv", format!("token-{}", self.entity)), keys, SeenState::load(self.state.clone()).unwrap()).unwrap()
+    }
+    /// 一台沒有任何 Seen-state 的新裝置。
+    fn fresh_session(&self) -> Session {
+        let keys = AccountKeys::from_bundle(&self.keys.to_bundle()).unwrap();
+        Session::with(Api::new(&self.addr, "osv", format!("token-{}", self.entity)), keys, SeenState::in_memory()).unwrap()
     }
     fn fingerprint(&self) -> String {
         identity::format_fingerprint(&self.session().share_code().unwrap().fingerprint())
@@ -528,4 +539,194 @@ fn an_invitation_the_owner_did_not_sign_is_not_shown() {
     let e = err(bob.session().accept_invitation(&vid, &alice.fingerprint()));
     assert!(e.contains("did not sign"), "{e}");
     assert!(bob.seen().pinned("alice").is_none());
+}
+
+fn remove(alice: &User, vid: &str, who: &str) -> u64 {
+    let s = alice.session();
+    let v = s.resolve_vault(vid).unwrap();
+    s.remove_member(&v, who).unwrap()
+}
+
+/// 伺服器替 `who` 塞進一個新版本：`key` 加密、`vault_version` 是簽章裡聲稱的 Vault 版本。
+struct Forgery<'a> {
+    who: &'a User,
+    key: &'a crypto::SymmetricKey,
+    version: u64,
+    vault_version: u64,
+    prev: &'a [u8; 32],
+    password: &'a str,
+}
+
+fn add_signed_item(srv: &Server, v: &VaultInfo, iid: &str, f: Forgery) {
+    let Forgery { who, key, version, vault_version, prev, password } = f;
+    let env = osv::item::seal(key, &v.id, iid, version, &item("db", password)).unwrap();
+    let msg = crypto::sign::item_message(&crypto::sign::ItemRecord {
+        vault_id: &v.id, item_id: iid, version, vault_version, prev_hash: prev, envelope: &env, deleted: false, signer: &who.entity,
+    });
+    srv.store.lock().unwrap().items.get_mut(&(v.id.clone(), iid.to_string())).unwrap().push(json!({
+        "version": version, "vault_version": vault_version, "envelope": BASE64.encode(&env), "deleted": false,
+        "prev_hash": BASE64.encode(prev), "signature": BASE64.encode(&who.keys.signing.sign(&msg)), "signer": who.entity}));
+}
+
+#[test]
+fn removing_a_member_cuts_off_access_flags_the_vault_and_keeps_their_history_valid() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let sb = bob.session();
+    let vb = sb.resolve_vault(&vid).unwrap();
+    let bobs = sb.create_item(&vb, &item("by-bob", "bob-pw")).unwrap(); // 被移除之前寫的
+
+    let version = remove(&alice, &vid, "bob");
+    // 名單、前成員紀錄與旗標都在 owner 的簽章裡
+    let sa = alice.session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    assert_eq!(va.version, version);
+    assert!(va.record.rotation_pending);
+    assert_eq!(va.record.members.len(), 1);
+    assert_eq!(va.record.former_members.len(), 1);
+    assert_eq!((va.record.former_members[0].entity.as_str(), va.record.former_members[0].removed_at), ("bob", version));
+    // bob 立刻讀不到，而且被告知可能是被移除了
+    let e = err(bob.session().vaults());
+    assert!(e.contains("removed you"), "{e}");
+    // 他被移除之前寫的版本仍然可以驗證
+    assert_eq!(password_of(&sa.resolve_item(&va, &bobs).unwrap()), "bob-pw");
+    assert_eq!(sa.verify_vault(&va).unwrap(), (2, 3));
+    // 不能移除 owner、不在名單的人，非 owner 不能移除
+    assert!(err(sa.remove_member(&va, "alice")).contains("owner"));
+    assert!(err(sa.remove_member(&va, "zed")).contains("not a member"));
+    let _ = iid;
+}
+
+#[test]
+fn the_pending_flag_is_signed_so_the_server_cannot_hide_it() {
+    let srv = Server::new();
+    let (alice, vid, _) = alice_with_vault(&srv);
+    let bob = srv.user("bob");
+    let carol = srv.user("carol");
+    invite(&alice, &vid, &bob, "writer");
+    invite(&alice, &vid, &carol, "reader");
+    accept(&bob, &alice, &vid);
+    accept(&carol, &alice, &vid);
+    remove(&alice, &vid, "bob");
+    assert!(carol.session().resolve_vault(&vid).unwrap().record.rotation_pending);
+    // 伺服器把旗標拿掉，或把前成員紀錄拿掉：簽章對不上
+    for tamper in [
+        (|v: &mut Value| v["rotation_pending"] = false.into()) as fn(&mut Value),
+        |v: &mut Value| v["former_members"] = json!([]),
+    ] {
+        let good = srv.store.lock().unwrap().vaults[&vid].clone();
+        tamper(srv.store.lock().unwrap().vaults.get_mut(&vid).unwrap());
+        assert!(err(carol.session().vaults()).contains("invalid signature"));
+        srv.store.lock().unwrap().vaults.insert(vid.clone(), good);
+    }
+    assert_eq!(carol.session().vaults().unwrap().len(), 1);
+}
+
+#[test]
+fn rotating_the_vault_key_cuts_off_the_old_key_and_clears_the_flag() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let (bob, carol) = (srv.user("bob"), srv.user("carol"));
+    invite(&alice, &vid, &bob, "writer");
+    invite(&alice, &vid, &carol, "reader");
+    accept(&bob, &alice, &vid);
+    accept(&carol, &alice, &vid);
+    let old_key_of_bob = bob.session().resolve_vault(&vid).unwrap().key;
+    remove(&alice, &vid, "bob");
+
+    let sa = alice.session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    let moved = sa.rotate_vault_key(&va).unwrap();
+    assert_eq!(moved, 1);
+    let va2 = alice.session().resolve_vault(&vid).unwrap();
+    assert!(!va2.record.rotation_pending, "the flag is cleared once everything is moved");
+    assert_ne!(va2.key.as_bytes(), old_key_of_bob.as_bytes());
+    assert_eq!(va2.older.len(), 1, "the old key stays in the history so old versions remain readable");
+    assert_eq!(va2.version, va.version + 2, "key rotation, then the flag cleared");
+    // 被移除的人手上的舊 Vault Key 解不開新版本；留下的成員（reader）用新的包裝照常讀，歷史也讀得到
+    let latest = alice.session().resolve_item(&va2, &iid).unwrap();
+    let rec = srv.store.lock().unwrap().items[&(vid.clone(), iid.clone())].last().unwrap().clone();
+    let env = BASE64.decode(rec["envelope"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(osv::item::open(&old_key_of_bob, &vid, &iid, latest.version, &env).is_err());
+    let sc = carol.session();
+    let vc = sc.resolve_vault(&vid).unwrap();
+    assert_eq!(password_of(&sc.resolve_item(&vc, &iid).unwrap()), "v2");
+    assert_eq!(password_of(&sc.item_version(&vc, &iid, 1).unwrap().unwrap()), "v1");
+    assert_eq!(sc.verify_vault(&vc).unwrap(), (1, 3));
+    // 新寫入用新的 Vault Key
+    let n = alice.session().create_item(&va2, &item("after", "x")).unwrap();
+    let rec = srv.store.lock().unwrap().items[&(vid.clone(), n.clone())][0].clone();
+    let env = BASE64.decode(rec["envelope"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(osv::item::open(&old_key_of_bob, &vid, &n, 1, &env).is_err());
+    // 只有 owner 能輪替
+    assert!(err(sc.rotate_vault_key(&vc)).contains("only the owner"));
+}
+
+#[test]
+fn an_interrupted_vault_key_rotation_resumes_without_rotating_again() {
+    let srv = Server::new();
+    let (alice, vid, _) = alice_with_vault(&srv);
+    let s = alice.session();
+    let v = s.resolve_vault(&vid).unwrap();
+    for i in 0..3 {
+        s.create_item(&v, &item(&format!("extra{i}"), "pw")).unwrap();
+    }
+    srv.store.lock().unwrap().fail_item_puts_after = Some(2);
+    let e = err(alice.session().rotate_vault_key(&alice.session().resolve_vault(&vid).unwrap()));
+    assert!(e.contains("OpenBao error") || e.contains("500"), "{e}");
+    let mid = alice.session().resolve_vault(&vid).unwrap();
+    assert!(mid.record.rotation_pending, "the flag stays until everything is moved");
+    assert_eq!(mid.older.len(), 1);
+
+    srv.store.lock().unwrap().fail_item_puts_after = None;
+    let moved = alice.session().rotate_vault_key(&mid).unwrap();
+    assert_eq!(moved, 2, "only the items that were not moved yet");
+    let done = alice.session().resolve_vault(&vid).unwrap();
+    assert!(!done.record.rotation_pending);
+    assert_eq!(done.older.len(), 1, "resuming must not rotate the key a second time");
+    assert_eq!(alice.session().verify_vault(&done).unwrap().0, 4);
+    for i in alice.session().items(&done).unwrap() {
+        assert!(osv::item::open(&done.key, &vid, &i.id, i.version, &BASE64.decode(srv.store.lock().unwrap().items[&(vid.clone(), i.id.clone())].last().unwrap()["envelope"].as_str().unwrap().as_bytes()).unwrap()).is_ok());
+    }
+}
+
+#[test]
+fn after_the_key_is_rotated_a_forged_version_under_the_old_key_is_rejected() {
+    let srv = Server::new();
+    let (alice, vid, iid) = alice_with_vault(&srv);
+    let bob = srv.user("bob");
+    invite(&alice, &vid, &bob, "writer");
+    accept(&bob, &alice, &vid);
+    let vb = bob.session().resolve_vault(&vid).unwrap();
+    let bobs_old_key = crypto::SymmetricKey::from_bytes(*vb.key.as_bytes());
+    let removed_at = remove(&alice, &vid, "bob");
+
+    // 殘餘風險：被移除的 bob 與惡意伺服器串通，用舊 Vault Key 加密、舊簽章金鑰簽、謊報舊的 vault_version
+    let forge = |label: &str| {
+        let sa = alice.fresh_session();
+        let va = sa.resolve_vault(&vid).unwrap();
+        let latest = sa.resolve_item(&va, &iid).unwrap();
+        add_signed_item(&srv, &va, &iid, Forgery { who: &bob, key: &bobs_old_key, version: latest.version + 1, vault_version: removed_at - 1, prev: &latest.hash, password: label });
+        let r = alice.fresh_session().resolve_item(&alice.fresh_session().resolve_vault(&vid).unwrap(), &iid);
+        srv.store.lock().unwrap().items.get_mut(&(vid.clone(), iid.clone())).unwrap().pop();
+        r
+    };
+    // 沒輪替：看起來合法，只有「尚未輪替」的提醒能提醒（這是已記錄的殘餘風險）
+    assert_eq!(password_of(&forge("evil").unwrap()), "evil");
+    // 輪替之後：同樣的偽造被擋下
+    let va = alice.session().resolve_vault(&vid).unwrap();
+    alice.session().rotate_vault_key(&va).unwrap();
+    let e = err(forge("evil2"));
+    assert!(e.contains("forged by a former member"), "{e}");
+    // 誠實的情況不受影響
+    assert_eq!(password_of(&alice.session().resolve_item(&alice.session().resolve_vault(&vid).unwrap(), &iid).unwrap()), "v2");
+    // 被移除之後、誠實申報 vault_version 的偽造，本來就被擋
+    let sa = alice.fresh_session();
+    let va = sa.resolve_vault(&vid).unwrap();
+    let latest = sa.resolve_item(&va, &iid).unwrap();
+    add_signed_item(&srv, &va, &iid, Forgery { who: &bob, key: &va.key, version: latest.version + 1, vault_version: va.version, prev: &latest.hash, password: "late" });
+    assert!(err(alice.fresh_session().resolve_item(&alice.fresh_session().resolve_vault(&vid).unwrap(), &iid)).contains("after their removal"));
 }

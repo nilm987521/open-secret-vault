@@ -263,6 +263,7 @@ bob() { XDG_RUNTIME_DIR="$W/run-bob" OSV_DATA_DIR="$W/data-bob" OSV_CONFIG_DIR="
 BOBPW="bob master password"
 echo "$BOBPW" | bob register --password-stdin --kit-path "$W/bob-kit.txt" --recovery-path "$W/bob-rc.txt" >/dev/null
 echo "$BOBPW" | bob unlock --password-stdin >/dev/null
+has() { [[ "$2" == *"$1"* ]]; }   # 先存進變數再比對，避免 grep -q 提早結束造成 SIGPIPE
 fp_of() { sed -n '/^Fingerprint:/{n;s/^ *//;p}'; }
 code_of() { sed -n '/^Share Code:/{n;s/^ *//;p}'; }
 BOB_OUT=$(bob account share-code); BOB_CODE=$(echo "$BOB_OUT" | code_of); BOB_FP=$(echo "$BOB_OUT" | fp_of)
@@ -276,28 +277,55 @@ printf 'team-secret\n' | $B item create team --title Shared --field concealed:pa
 $B member add team "$BOB_CODE" --role writer --fingerprint "$ALICE_FP" >/dev/null 2>&1 && fail "member add accepted another person's fingerprint"
 $B member add team "${BOB_CODE%??}" --role writer --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "a truncated Share Code was accepted"
 [ "$($B member list team | wc -l)" = 1 ] || fail "failed invitations changed the member list"
-bob invitations | grep -q 'no pending' || fail "bob was invited by a failed attempt"
+has 'no pending' "$(bob invitations)" || fail "bob was invited by a failed attempt"
 $B member add team "$BOB_CODE" --role writer --fingerprint "$BOB_FP" >/dev/null || fail "member add failed"
 # 被邀請者：接受之前看不到任何內容
 [ -z "$(bob vault list 2>/dev/null)" ] || fail "bob can see the vault before accepting"
-bob invitations | grep -q "$TEAM" || fail "invitation not listed"
-bob invitations | grep -q "$ALICE_FP" || fail "the owner's fingerprint is not shown"
+has "$TEAM" "$(bob invitations)" || fail "invitation not listed"
+has "$ALICE_FP" "$(bob invitations)" || fail "the owner's fingerprint is not shown"
 OUT=$(bob read 'op://Team/Shared/password' 2>&1) && fail "bob read before accepting: $OUT"
 [[ "$OUT" != *team-secret* ]] || fail "secret leaked before accepting"
 bob invitations accept "$TEAM" --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "accepted with the wrong fingerprint (his own)"
 [ -z "$(bob vault list 2>/dev/null)" ] || fail "a failed accept opened the vault"
 bob invitations accept "$TEAM" --fingerprint "$ALICE_FP" >/dev/null || fail "accept failed"
-bob vault list | grep -q 'Team  \[writer\]' || fail "accepted vault not listed with its role: $(bob vault list)"
+has 'Team  [writer]' "$(bob vault list)" || fail "accepted vault not listed with its role: $(bob vault list)"
 [ "$(bob read 'op://Team/Shared/password')" = team-secret ] || fail "bob cannot read the owner's item"
-bob verify team | grep -q "all signatures and hash chains valid" || fail "bob cannot verify the vault"
+has "all signatures and hash chains valid" "$(bob verify team)" || fail "bob cannot verify the vault"
 printf 'from-bob\n' | bob item create team --title ByBob --field concealed:password >/dev/null 2>&1 || fail "writer cannot create an item"
 [ "$($B read 'op://Team/ByBob/password')" = from-bob ] || fail "alice cannot read bob's item"
-$B verify team | grep -q "all signatures and hash chains valid" || fail "alice cannot verify bob's signatures"
-$B member list team | grep -q "writer" || fail "member list"
+has "all signatures and hash chains valid" "$($B verify team)" || fail "alice cannot verify bob's signatures"
+has "writer" "$($B member list team)" || fail "member list"
 bob member add team "$BOB_CODE" --role reader --fingerprint "$BOB_FP" >/dev/null 2>&1 && fail "a writer changed the member list"
 # 共享中的帳號不能 rotate（尚未支援），而且在動任何東西之前就拒絕
 printf '%s\n' "$PW" | $B rotate --password-stdin --kit-path "$W/kit-s.txt" --recovery-path "$W/rc-s.txt" >/dev/null 2>&1 && fail "rotate went ahead while a vault is shared"
 [ ! -e "$W/kit-s.txt" ] || fail "a refused rotation wrote a kit"
 [ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data changed by a refused rotation"
+
+echo "sharing: remove and rotate the vault key"
+BOB_ENT=$($B member list team | awk '$2=="writer"{print $1}')
+[ -n "$BOB_ENT" ] || fail "bob not in the member list"
+$B member remove team not-a-member >/dev/null 2>&1 && fail "removed someone who is not a member"
+OUT=$($B member remove team "$BOB_ENT") || fail "member remove failed"
+[[ "$OUT" == *"rotate-key"* ]] || fail "no reminder after removal: $OUT"
+bob read 'op://Team/Shared/password' >/dev/null 2>&1 && fail "bob still reads after being removed"
+OUT=$(bob vault list 2>&1) && fail "bob's vault list did not notice the removal"
+[[ "$OUT" == *"removed you"* ]] || fail "bob was not told: $OUT"
+has '(vault key rotation pending)' "$($B vault list)" || fail "owner is not reminded in vault list"
+OUT=$(printf 'after-removal\n' | $B item create team --title AfterRemoval --field concealed:password 2>&1 >/dev/null)
+[[ "$OUT" == *"has not been rotated"* ]] || fail "no reminder on write: $OUT"
+# bob 被移除之前寫的版本仍然有效
+[ "$($B read 'op://Team/ByBob/password')" = from-bob ] || fail "history written before the removal became unreadable"
+has "all signatures and hash chains valid" "$($B verify team)" || fail "history of a former member does not verify"
+OUT=$($B vault rotate-key team) || fail "rotate-key failed: $OUT"
+[[ "$OUT" == *"re-encrypted"* ]] || fail "rotate-key output: $OUT"
+! has 'rotation pending' "$($B vault list)" || fail "the reminder survived the rotation"
+[ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data unreadable after rotate-key"
+[ "$($B read 'op://Team/AfterRemoval/password')" = after-removal ] || fail "item written before rotate-key unreadable"
+[ "$($B read 'op://Team/ByBob/password')" = from-bob ] || fail "bob's old item unreadable after rotate-key"
+has "all signatures and hash chains valid" "$($B verify team)" || fail "verify fails after rotate-key"
+OUT=$(printf 'x\n' | $B item create team --title AfterRotate --field concealed:password 2>&1)
+! has "has not been rotated" "$OUT" || fail "reminder after rotation"
+$B vault rotate-key team >/dev/null || fail "a second rotate-key failed"
+[ "$($B read 'op://Team/Shared/password')" = team-secret ] || fail "data unreadable after the second rotate-key"
 
 echo "OK"

@@ -200,7 +200,7 @@ impl Session {
         // 見過的 Vault 不會憑空消失（目前沒有刪除 Vault 的指令）：消失代表被藏起來，或被管理者刪除。
         let missing: Vec<String> = self.seen.borrow().known_vaults().into_iter().filter(|k| !listed.contains(k)).collect();
         if !missing.is_empty() {
-            bail!("vault(s) you have used before are missing from the server: {}. They may have been hidden or deleted. If that was intended, run `osv state reset`.", missing.join(", "));
+            bail!("vault(s) you have used before are missing from the server: {}. They may have been hidden or deleted, or the owner may have removed you from them. If that was intended, run `osv state reset`.", missing.join(", "));
         }
         out.sort_by_key(|v| v.meta.name.to_lowercase());
         pending.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
@@ -336,7 +336,12 @@ impl Session {
         if rec.deleted {
             return Ok((hash, None, generation));
         }
-        let item = self.open_envelope(v, id, rec.version, &rec.envelope)?.0;
+        let (item, used_old_key) = self.open_envelope(v, id, rec.version, &rec.envelope)?;
+        // Vault Key 輪替完成之後，最新版本不會再用舊的 Vault Key：舊 Vault Key 只有被移除的成員仍然握有，
+        // 用它加密、再謊報舊的 vault_version 的版本，正是輪替要擋住的偽造。
+        if latest && used_old_key && !v.record.rotation_pending && !self.keys.rotation_pending() && !v.needs_rotation {
+            return Err(bad("the latest version is encrypted with a retired vault key although the vault key was rotated; it may have been forged by a former member"));
+        }
         Ok((hash, Some(item), generation))
     }
 
@@ -542,22 +547,90 @@ impl Session {
                 vaults += 1;
             }
             let v = self.open_vault(&id)?.with_context(|| format!("vault {id} disappeared during rotation"))?;
-            for s in self.api.list_items(&v.id)? {
-                let Some(rec) = self.api.get_item(&v.id, &s.id, None)? else { continue };
-                let (hash, item, _) = self.verify_item(&v, &s.id, &rec, true, false)?;
-                let Some(item) = item else { continue };
-                // 已經在目前的 Vault Key 底下就不必動
-                if item::open(&v.key, &v.id, &s.id, rec.version, &rec.envelope).is_ok() {
-                    continue;
-                }
-                let env = item::seal(&v.key, &v.id, &s.id, rec.version + 1, &item)?;
-                let msg = self.item_msg(&v, &s.id, rec.version + 1, &hash, &env, false);
-                let n = self.api.put_item(&v.id, &s.id, &ItemWrite { envelope: &env, expected_version: Some(rec.version), vault_version: v.version, prev_hash: &hash, signature: &self.keys.signing.sign(&msg) })?;
-                self.seen.borrow_mut().observe_item(&v.id, &s.id, n, &sign::record_hash(&msg), false, true)?;
-                items += 1;
-            }
+            items += self.reencrypt_items(&v)?;
         }
         Ok((vaults, items))
+    }
+
+    /// 把每個存活 Item 的最新版本重新加密到目前的 Vault Key（還在舊 Vault Key 底下的才動）。回傳搬移的 Item 數。
+    fn reencrypt_items(&self, v: &VaultInfo) -> Result<usize> {
+        let mut moved = 0;
+        for s in self.api.list_items(&v.id)? {
+            let Some(rec) = self.api.get_item(&v.id, &s.id, None)? else { continue };
+            let (hash, item, _) = self.verify_item(v, &s.id, &rec, true, false)?;
+            let Some(item) = item else { continue };
+            if item::open(&v.key, &v.id, &s.id, rec.version, &rec.envelope).is_ok() {
+                continue;
+            }
+            let env = item::seal(&v.key, &v.id, &s.id, rec.version + 1, &item)?;
+            let msg = self.item_msg(v, &s.id, rec.version + 1, &hash, &env, false);
+            let n = self.api.put_item(&v.id, &s.id, &ItemWrite { envelope: &env, expected_version: Some(rec.version), vault_version: v.version, prev_hash: &hash, signature: &self.keys.signing.sign(&msg) })?;
+            self.seen.borrow_mut().observe_item(&v.id, &s.id, n, &sign::record_hash(&msg), false, true)?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// 有沒有存活 Item 的最新版本還在舊的 Vault Key 底下（輪替做到一半）。
+    fn has_unmoved_items(&self, v: &VaultInfo) -> Result<bool> {
+        for s in self.api.list_items(&v.id)? {
+            if let Some(rec) = self.api.get_item(&v.id, &s.id, None)?
+                && !rec.deleted
+                && item::open(&v.key, &v.id, &s.id, rec.version, &rec.envelope).is_err()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 移除成員（只有 owner）。對方立刻讀不到這個 Vault，但他手上的 Vault Key 仍然有效，
+    /// 所以名單帶著簽章過的 `rotation_pending`，提醒 owner 之後輪替 Vault Key。
+    pub fn remove_member(&self, v: &VaultInfo, entity: &str) -> Result<u64> {
+        if !v.is_owner() {
+            bail!("only the owner of this vault can change its members");
+        }
+        let rec = self.api.get_vault(&v.id)?.context("the vault disappeared")?;
+        if rec.version != v.version {
+            bail!("the vault changed on the server (version {}); run the command again", rec.version);
+        }
+        let next = vault::remove_member(&self.keys, &self.entity, &v.id, &rec, entity)?;
+        self.api.update_members(&v.id, &next)?;
+        self.seen.borrow_mut().observe_vault(&v.id, next.version, &sign::sha256(&next.message(&v.id)))?;
+        self.save_state()?;
+        Ok(next.version)
+    }
+
+    /// 輪替單一 Vault 的 Vault Key（只有 owner）：換新的 Vault Key 並重新包裝給每位目前的成員，
+    /// 把每個存活 Item 的最新版本用它重新加密，最後清除 `rotation_pending`。可以中斷後重跑：
+    /// 若發現已經換過 Vault Key、但還有 Item 沒搬完，就接續搬移，不會再換一次。回傳搬移的 Item 數。
+    pub fn rotate_vault_key(&self, v: &VaultInfo) -> Result<usize> {
+        if !v.is_owner() {
+            bail!("only the owner of this vault can rotate its key");
+        }
+        let resuming = self.has_unmoved_items(v)?;
+        let v = if resuming {
+            self.open_vault(&v.id)?.context("the vault disappeared")?
+        } else {
+            let rec = self.api.get_vault(&v.id)?.context("the vault disappeared")?;
+            if rec.version != v.version {
+                bail!("the vault changed on the server (version {}); run the command again", rec.version);
+            }
+            let opened = vault::open(&self.keys, &self.entity, &v.id, &rec, &PinStatus::Matches)?;
+            let next = vault::rotate_key(&self.keys, &self.entity, &v.id, &rec, &opened)?;
+            self.api.update_members(&v.id, &next)?;
+            self.seen.borrow_mut().observe_vault(&v.id, next.version, &sign::sha256(&next.message(&v.id)))?;
+            self.open_vault(&v.id)?.context("the vault disappeared")?
+        };
+        let moved = self.reencrypt_items(&v)?;
+        let rec = self.api.get_vault(&v.id)?.context("the vault disappeared")?;
+        if rec.rotation_pending {
+            let done = vault::finish_key_rotation(&self.keys, &self.entity, &v.id, &rec)?;
+            self.api.update_members(&v.id, &done)?;
+            self.seen.borrow_mut().observe_vault(&v.id, done.version, &sign::sha256(&done.message(&v.id)))?;
+        }
+        self.save_state()?;
+        Ok(moved)
     }
 
     pub fn delete_item(&self, v: &VaultInfo, info: &ItemInfo) -> Result<()> {

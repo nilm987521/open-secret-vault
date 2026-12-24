@@ -231,6 +231,10 @@ impl Api {
             "expected_version": v.version - 1,
             "signature": BASE64.encode(&v.signature),
         });
+        let mut body = body;
+        if !v.key_history.is_empty() {
+            body["key_history"] = BASE64.encode(&v.key_history).into();
+        }
         self.call("PUT", &format!("vaults/{id}"), &[], Some(&body))?;
         Ok(())
     }
