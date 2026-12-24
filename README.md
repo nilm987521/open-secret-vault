@@ -28,6 +28,24 @@
 | `dev/` | 本機開發環境（docker compose）與端到端測試 |
 | `docs/` | 設計決定（ADR）與威脅模型 |
 
+## 安裝
+
+目前只支援 **Linux**（x86_64 與 aarch64）。macOS 與 Windows 還不能用：本地 agent 用到 Linux 專屬的行程憑證與時鐘。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nilm987521/open-secret-vault/main/install.sh | sh        # 最新版
+curl -fsSL https://raw.githubusercontent.com/nilm987521/open-secret-vault/main/install.sh | sh -s v0.1.0   # 指定版本
+```
+
+預設裝到 `~/.local/bin/osv`（用 `OSV_INSTALL_DIR` 改）。腳本會核對 Release 裡的 `SHA256SUMS`，但它與執行檔來自同一處，只能擋下損毀，擋不下發布者被入侵；要驗證來源，用 `gh attestation verify <檔案> --repo nilm987521/open-secret-vault`，或自己[從原始碼建置](#本機試用)。想先看腳本再執行，就先下載再讀。
+
+OpenBao 這端要的外掛執行檔也在 Release 裡（`osv-plugin-linux-amd64`、`osv-plugin-linux-arm64`）。放進 OpenBao 的 `plugin_directory` 並改名為 `osv-plugin`（雜湊是檔案本身的，改名不影響）後註冊；`SHA256SUMS` 裡對應那一行就是註冊需要的雜湊：
+
+```sh
+bao plugin register -sha256=<SHA256SUMS 裡對應那一行的雜湊> secret osv-plugin
+bao secrets enable -path=osv osv-plugin
+```
+
 ## 本機試用
 
 需要 Go、Rust 工具鏈與 Docker。
