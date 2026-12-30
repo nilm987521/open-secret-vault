@@ -49,6 +49,12 @@ jobs:
       - name: Test
         working-directory: cli
         run: cargo test --locked
+      # Quick Unlock 的假封存後端只在這個 feature 下編譯；也要 lint 與測試它。
+      - name: Clippy and test with the test sealer
+        working-directory: cli
+        run: |
+          cargo clippy --locked --all-targets --features osv/test-sealer -- -D warnings
+          cargo test --locked --features osv/test-sealer
 
   # Go 與 Rust 各自實作簽章訊息，共用 testvectors/；向量若被改動卻沒有重新產生，這裡會抓到。
   vectors:

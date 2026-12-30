@@ -767,19 +767,27 @@ fn passwd(cfg: &Config, socket: &std::path::Path, from_stdin: bool) -> Result<()
     Ok(())
 }
 
-fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secret_key: bool) -> Result<()> {
+/// 取得自己的 Account；還沒註冊就說明下一步。
+fn fetch_account(cfg: &Config, socket: &std::path::Path) -> Result<osv::api::StoredAccount> {
     let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
-    let Some(stored) = api.get_account()? else {
-        bail!("no Account on {}; run `osv register` first", cfg.address);
-    };
+    match api.get_account()? {
+        Some(stored) => Ok(stored),
+        None => bail!("no Account on {}; run `osv register` first", cfg.address),
+    }
+}
+
+fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secret_key: bool) -> Result<()> {
+    let stored = fetch_account(cfg, socket)?;
     // 腳本（--password-stdin）與重新輸入 Secret Key 時不碰 Quick Unlock：不跳出驗證，也不卡住。
     let quick = if password_stdin || ask_secret_key { None } else { try_quick_unlock(cfg, &stored) };
     let used_quick = quick.is_some();
     let keys = match quick {
-        Some(keys) => keys,
+        Some(keys) => {
+            remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
+            keys
+        }
         None => unlock_with_password(cfg, &stored, password_stdin, ask_secret_key)?.0,
     };
-    remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
 
     let client = Client::new(socket.to_path_buf());
     client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
@@ -789,7 +797,7 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
 }
 
 /// 以 Master Password 與 Secret Key 解開金鑰，並交出 Account Unlock Key（Quick Unlock 封存用）。
-/// 本機沒有 Secret Key（或 `ask_secret_key`）時會詢問，成功後存起來。
+/// 本機沒有 Secret Key（或 `ask_secret_key`）時會詢問；通過回滾檢查之後才存起來。
 fn unlock_with_password(cfg: &Config, stored: &osv::api::StoredAccount, password_stdin: bool, ask_secret_key: bool) -> Result<(AccountKeys, account::AccountUnlockKey)> {
     let store = keystore::default_store();
     let (secret_key, known) = match store.get(&cfg.profile())? {
@@ -808,6 +816,7 @@ fn unlock_with_password(cfg: &Config, stored: &osv::api::StoredAccount, password
         eprintln!("note: this account uses non-default key-derivation settings ({} MiB, {} iterations, {} lanes); unlocking may take a moment", e.kdf_memory_kib / 1024, e.kdf_iterations, e.kdf_parallelism);
     }
     let unlocked = account::unlock_returning_key(&stored.envelope, stored.version, &pw, secret_key.trim())?;
+    remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
     if !known {
         warn_if_file(store.set(&cfg.profile(), secret_key.trim())?);
     }
@@ -844,12 +853,8 @@ fn try_quick_unlock(cfg: &Config, stored: &osv::api::StoredAccount) -> Option<Ac
 fn quick_unlock_enable(cfg: &Config, socket: &std::path::Path, password_stdin: bool) -> Result<()> {
     let data = config::data_dir();
     let sealer = quick_unlock::backend(&data).map_err(|why| anyhow::anyhow!("Quick Unlock is not available on this device: {why}"))?;
-    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
-    let Some(stored) = api.get_account()? else {
-        bail!("no Account on {}; run `osv register` first", cfg.address);
-    };
+    let stored = fetch_account(cfg, socket)?;
     let (_, unlock_key) = unlock_with_password(cfg, &stored, password_stdin, false)?;
-    remember_account(cfg, stored.version, &stored.envelope)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let contents = quick_unlock::Contents { profile: cfg.profile(), master_password_at: now, unlock_key };
     quick_unlock::save(&quick_unlock::store(&data), &*sealer, &contents)?;

@@ -82,20 +82,23 @@ grep -q "$PW" "$QF" && fail "the Master Password is in the Sealed Unlock Key fil
 # 解鎖不讀標準輸入：要是它問了 Master Password，就會讀到空字串而失敗
 $B lock >/dev/null
 OUT=$(QU $B unlock </dev/null 2>&1) || fail "Quick Unlock failed: $OUT"
-[[ "$OUT" == *"Quick Unlock"* ]] || fail "unlock did not say it used Quick Unlock: $OUT"
+[[ "$OUT" == *"unlocked with Quick Unlock"* ]] || fail "unlock did not say it used Quick Unlock: $OUT"
 [ "$($B item get personal "$ID" --field username)" = u ] || fail "cannot read an Item after Quick Unlock"
 # 伺服器上沒有任何與 Quick Unlock 相關的新資料
 [ "$(account_data)" = "$ACCT_BEFORE" ] || fail "enabling Quick Unlock changed the account on the server"
 [ "$($B vault list)" = "$VAULTS_BEFORE" ] || fail "enabling Quick Unlock changed the vaults on the server"
 # 權限過寬的 Sealed Unlock Key 不讀（退回 Master Password，這裡沒有輸入所以失敗）
 $B lock >/dev/null; chmod 644 "$QF"
-QU $B unlock </dev/null >/dev/null 2>&1 && fail "a world-readable Sealed Unlock Key was used"
+OUT=$(QU $B unlock </dev/null 2>&1) && fail "a world-readable Sealed Unlock Key was used"
+[[ "$OUT" == *"accessible by other users"* && "$OUT" == *"Master Password"* ]] || fail "a world-readable Sealed Unlock Key did not fall back with the reason: $OUT"
 chmod 600 "$QF"
 QU $B quick-unlock disable >/dev/null || fail "disable failed"
 [ "$(qu_files)" = 0 ] || fail "disable left the Sealed Unlock Key behind"
 $B lock >/dev/null
-QU $B unlock </dev/null >/dev/null 2>&1 && fail "unlocked without the Master Password after disable"
+OUT=$(QU $B unlock </dev/null 2>&1) && fail "unlocked without the Master Password after disable"
+[[ "$OUT" == *"Master Password:"* && "$OUT" != *"Quick Unlock"* ]] || fail "after disable, unlock did not simply ask for the Master Password: $OUT"
 echo "$PW" | $B unlock --password-stdin >/dev/null
+[ "$(account_data)" = "$ACCT_BEFORE" ] && [ "$($B vault list)" = "$VAULTS_BEFORE" ] || fail "Quick Unlock left something behind on the server"
 
 echo "concurrent edit, different fields: merged"
 ( { sleep 2; echo A-password; } | $B item edit personal "$ID" --field concealed:password >"$W/a.txt" 2>&1 & )

@@ -6,10 +6,10 @@
 
 **Status:** resolved
 
-- [x] `dev/e2e.sh` 新增「quick unlock」一段（以測試 feature 建置、隔離 keyring 服務名稱、資料目錄與 agent socket）：enable → lock → unlock 不需 **Master Password** → 讀到 **Item** → disable → unlock 又要求 **Master Password**
+- [x] `dev/e2e.sh` 新增「quick unlock」一段（以測試 feature 建置；與腳本其他段落共用它已隔離的 keyring 服務名稱、資料目錄與 agent socket）：enable → lock → unlock 不需 **Master Password** → 讀到 **Item** → disable → unlock 又要求 **Master Password**
 - [x] enable 時輸錯 **Master Password** 會失敗且不寫檔；不可用時說明原因
 - [x] **Sealed Unlock Key** 檔案權限 0600、目錄 0700、原子寫入，權限過寬時拒讀
-- [x] 伺服器上沒有任何與 **Quick Unlock** 相關的新資料
+- [x] 伺服器上的 Account 與 Vault 在 enable、Quick Unlock、disable 前後都不變（dev 伺服器沒有開放列出外掛全部儲存的方法，所以只比對這兩者）
 - [x] 不開 feature 時假後端不存在；release 建置不開這個 feature
 - [x] README 新增 **Quick Unlock** 一節的骨架；部署手冊註明伺服器不需任何設定
 
@@ -34,3 +34,16 @@ CLI：`osv quick-unlock enable [--password-stdin]` 用 `unlock_returning_key` �
 - 失敗時目前一律保留 Sealed Unlock Key 並退回；依類別刪除或保留、強制旗標，留給 04。
 - `unlock` 改成在回滾檢查之前就把新輸入的 Secret Key 存起來（解鎖已證明它正確），其餘順序不變。
 - TDD：e2e 段落先寫並確認紅燈（`unrecognized subcommand 'quick-unlock'`）才實作；`quick_unlock` 的單元測試是與模組一起寫的，沒有逐一先紅燈。
+
+### Code review 後的修正
+
+Standards 與 Spec 兩軸 review 之後：
+
+- 假後端讀出的金鑰改放 `Zeroizing`；它建立資料目錄時也用 0700。
+- `FileStore`：暫存檔名包含 profile（原本每個 profile 共用 `quick-unlock.tmp`／`secret-key.tmp`），錯誤訊息不再一律說 "secret key file"，新增不讀內容的 `exists`；`quick_unlock::remove` 用它，權限過寬的檔案也能刪除並正確回報（新增單元測試）。
+- 檔案格式版本改用常數；WSL 偵測改看 `/proc/sys/kernel/osrelease`。
+- Secret Key 恢復成通過回滾檢查之後才存（02 原本把順序換了）。`unlock` 與 `enable` 共用 `fetch_account`。
+- `test-sealer` 在最佳化建置中會 `compile_error!`，不只是註解；CI 另外以這個 feature 跑 clippy 與 `cargo test`。
+- e2e：Quick Unlock 成功要看到 "unlocked with Quick Unlock"（原本退回訊息也會符合）；權限過寬要看到原因並改問 Master Password；disable 之後要看到單純的 "Master Password:" 提示；disable 之後再比對一次伺服器。
+- Spec 的中繼資料一節改成實際做法（後端種類在封存範圍外、不放 entity id）；`Sealer` 沒有可用性方法、可用性由 `select` 判斷，相關提醒寫進 04、06、07。
+- README 註明 `--ask-secret-key` 也不走 Quick Unlock（這比 spec 多做了一點：重新輸入 Secret Key 本來就是要走密碼流程）。

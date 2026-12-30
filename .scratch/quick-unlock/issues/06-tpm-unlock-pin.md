@@ -4,6 +4,10 @@
 
 **Blocked by:** 03, 04
 
+**From 02's review:**
+- TPM 2.0 的 sealed data object 最多 128 bytes，封存內容是 62 bytes 加上 profile（`address|mount`），profile 長一點就放不下。做法：TPM 只封存一把隨機的包裝金鑰，內容在 TPM 外以 AEAD 加密；或縮短內容（例如改放 profile 的雜湊）。
+- `Sealer` 沒有可用性檢查的方法，可用性在 `select` 判斷；沒有 `tss` 群組權限的提示要放在那裡（現在不論有沒有權限都回報「尚未支援」）。只有 `/dev/tpm0`、沒有 `/dev/tpmrm0` 的機器目前會被說成「沒有硬體」。
+
 **Status:** ready-for-agent
 
 - [ ] 對 swtpm 的整合測試：封存後能解封、**Unlock PIN** 錯誤被拒、連續錯誤進入鎖定並回報被鎖住、換一個 swtpm 實例就解不開

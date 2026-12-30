@@ -133,7 +133,7 @@ osv vault rotate-key team
 
 - 預設關閉，每台裝置各自啟用；只存在這台裝置，伺服器不知道、也不需要任何設定。
 - `osv lock` 與 agent 的閒置鎖定照舊清除記憶體中的金鑰，但不刪除 Sealed Unlock Key。
-- `--password-stdin` 永遠不走 Quick Unlock，腳本不會跳出驗證。任何一步不成功都印出原因並改問 Master Password。
+- `--password-stdin` 與 `--ask-secret-key` 不走 Quick Unlock，腳本不會跳出驗證。任何一步不成功都印出原因並改問 Master Password。
 - 目前只有測試用的後端；原生 Linux 的 TPM 加 Unlock PIN、WSL 的 Windows Hello 尚未完成，在這些裝置上 `enable` 會說明「尚未支援」。
 
 ### Tab 補全

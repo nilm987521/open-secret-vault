@@ -12,6 +12,10 @@ pub mod seen;
 pub mod keystore;
 pub mod oidc;
 pub mod quick_unlock;
+
+// 假封存後端只給測試用：最佳化（release）建置開了它就無法編譯，避免誤發佈。
+#[cfg(all(feature = "test-sealer", not(debug_assertions)))]
+compile_error!("the test-sealer feature is for tests only and must not be enabled in a release build");
 pub mod kit;
 pub mod reference;
 pub mod resolve;

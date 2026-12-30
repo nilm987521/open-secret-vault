@@ -1,5 +1,6 @@
-//! Secret Key 的本地儲存：優先放作業系統的 keyring，不可用時退回權限 0600 的檔案。
+//! 本機的私人儲存。Secret Key 優先放作業系統的 keyring，不可用時退回權限 0600 的檔案；
 //! Secret Key 與 Master Password 必須分開存放，所以兩者都不會寫進設定檔。
+//! [`FileStore`] 也用來存 Sealed Unlock Key（Quick Unlock）。
 
 use anyhow::{Context, Result};
 use std::{io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}, path::PathBuf};
@@ -72,16 +73,24 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    /// 這個 profile 有沒有檔案。不讀內容，所以權限過寬時也能回答（例如為了刪除它）。
+    pub fn exists(&self, profile: &str) -> Result<bool> {
+        Ok(self.path(profile).try_exists()?)
+    }
+}
+
 impl SecretStore for FileStore {
     fn set(&self, profile: &str, value: &str) -> Result<()> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
         let path = self.path(profile);
-        let tmp = path.with_extension("tmp");
+        // 暫存檔名包含完整的檔名（含 profile），兩個 profile 同時寫入時不會共用同一個暫存檔。
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
         let _ = std::fs::remove_file(&tmp);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(value.as_bytes())?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &path).context("replace secret key file")?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))?;
         Ok(())
     }
     fn get(&self, profile: &str) -> Result<Option<Zeroizing<String>>> {

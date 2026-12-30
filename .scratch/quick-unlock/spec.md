@@ -66,7 +66,7 @@ agent 閒置 30 分鐘就清掉金鑰，之後每次 **Unlock** 都要再打一�
 
 **封存的內容與檔案**
 - 封存的是 **Account Unlock Key**，不是 **Master Password**（ADR-0006）。
-- 一併受保護的中繼資料：格式版本、後端種類、profile、entity id、上次輸入 **Master Password** 的時間。中繼資料放在封存範圍內，竄改會導致解不開，所以改時間戳無法延長期限。
+- 一併受保護的中繼資料：格式版本、profile、上次輸入 **Master Password** 的時間。中繼資料放在封存範圍內，竄改會導致解不開，所以改時間戳無法延長期限。後端種類寫在檔案裡、封存範圍外：被改掉只會讓 osv 拒絕嘗試解封（與資料損毀相同）。不放 entity id：**Account Unlock Key** 是否屬於這個 Account，已由解開私鑰時的 AAD（綁兩把公鑰）與 Envelope 簽章驗證保證。（實作 issue 02 時修訂。）
 - 每個 profile 一個檔案，放在資料目錄，權限與現有 Secret Key 備援檔相同（目錄 0700、檔案 0600、原子寫入、讀取時拒絕過寬的權限）。
 - **Account Unlock Key** 是否仍有效，以「能否解開伺服器上的 Account 私鑰」判斷：解不開即視為無法解開，刪除封存資料並退回 **Master Password**。`passwd`、`rotate`、`recover` 因此不需要額外處理；成功執行後仍主動刪除這台裝置的封存資料，免得留著無用的檔案。
 

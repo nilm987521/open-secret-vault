@@ -4,6 +4,8 @@
 
 **Blocked by:** 02
 
+**From 02's review:** `try_quick_unlock` 目前把每種失敗都轉成文字並回傳 `None`，而 `unlock_with_key` 的 `WrongUnlockKey` 沒有歸成「無法解開」。這張要讓它回傳失敗類別，再依類別刪除或保留 Sealed Unlock Key。
+
 **Status:** ready-for-agent
 
 - [ ] e2e：取消、鎖住時退回且封存檔仍在；無法解開時退回且封存檔被刪；每種情況印出對應原因

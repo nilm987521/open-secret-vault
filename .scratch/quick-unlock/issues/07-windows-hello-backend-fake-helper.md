@@ -4,6 +4,8 @@
 
 **Blocked by:** 03, 04
 
+**From 02's review:** WSL 偵測已改用 `/proc/sys/kernel/osrelease` 是否含 "microsoft"（`WSL_DISTRO_NAME` 只當輔助）。可用性在 `select` 判斷，「沒有內嵌 helper」的檢查也放在那裡。
+
 **Status:** ready-for-agent
 
 - [ ] 以假 helper 測試安裝與雜湊驗證：被換掉的 helper 會被重寫且不會被執行
