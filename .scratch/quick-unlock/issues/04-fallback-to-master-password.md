@@ -1,6 +1,6 @@
 # 04: 失敗時退回 Master Password
 
-**What to build:** **Quick Unlock** 任何一步不成功時，使用者都還能用 **Master Password** 解鎖，並看到一行原因。取消或暫時無法驗證、被鎖住（可得時附等待時間）→ 保留封存檔；無法解開，或取回的 **Account Unlock Key** 解不開伺服器上的 Account 私鑰 → 刪除封存檔。新旗標強制本次使用 **Master Password**；`--password-stdin` 永遠不觸發 **Quick Unlock**。
+**What to build:** **Quick Unlock** 任何一步不成功時，使用者都還能用 **Master Password** 解鎖，並看到一行原因。取消或暫時無法驗證、被鎖住（可得時附等待時間）→ 保留封存檔；無法解開，或取回的 **Account Unlock Key** 解不開伺服器上的私鑰（**Account Key Pair** 與 **Signing Key**） → 刪除封存檔。新旗標強制本次使用 **Master Password**；`--password-stdin` 永遠不觸發 **Quick Unlock**。
 
 **Blocked by:** 02
 

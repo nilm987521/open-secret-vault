@@ -6,7 +6,7 @@
 
 **Status:** ready-for-human
 
-- [ ] enable（跳出 Windows Hello）→ lock → unlock（人臉、指紋、PIN 各一次）→ 讀取 **Item**
+- [ ] enable（跳出 Windows Hello）→ lock → unlock（人臉、指紋、Windows Hello PIN 各一次）→ 讀取 **Item**
 - [ ] 取消驗證時退回 **Master Password**
 - [ ] 透過遠端桌面時回報不可用並退回
 - [ ] Windows 重設 Windows Hello 後，unlock 回報無法解開、刪除封存檔並退回

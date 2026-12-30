@@ -9,4 +9,4 @@
 - [ ] CI 交叉編譯兩個架構成功，release workflow 產出內嵌 helper 的 osv
 - [ ] helper 不呼叫 Windows Hello 的部分（參數、結束碼）有單元測試
 - [ ] 使用者在 Windows 上手動執行一次：同一 challenge 兩次得到相同簽章，結果記在本 ticket
-- [ ] README 的建置說明列出交叉編譯需求；README 與威脅模型補上 Windows Hello 的段落（PIN、人臉、指紋都能解鎖）
+- [ ] README 的建置說明列出交叉編譯需求；README 與威脅模型補上 Windows Hello 的段落（Windows Hello PIN、人臉、指紋都能解鎖）

@@ -44,12 +44,14 @@ pub struct AccountEnvelope {
     pub rotation_signature: Option<String>,
 }
 
-/// Account Unlock Key：解開 Account 私鑰的對稱金鑰。由 Master Password 與 Secret Key 推導，
-/// 或由 Quick Unlock 取回（ADR-0006）。離開作用域時清除，Debug 不顯示內容。
-#[derive(Clone, Debug)]
+/// Account Unlock Key：解開 Account Key Pair 與 Signing Key 私鑰的對稱金鑰。由 Master Password 與
+/// Secret Key 推導，或由 Quick Unlock 從 Sealed Unlock Key 取回（ADR-0006）。離開作用域時清除，Debug 不顯示內容。
+/// 刻意不實作 Clone：每多一份副本就多一份活著的金鑰。
+#[derive(Debug)]
 pub struct AccountUnlockKey(SymmetricKey);
 
 impl AccountUnlockKey {
+    /// 傳入的陣列是按值複製的：呼叫端應把來源放在 `Zeroizing` 裡，自己的副本才會被清除。
     pub fn from_bytes(b: [u8; 32]) -> Self {
         Self(SymmetricKey::from_bytes(b))
     }
@@ -58,8 +60,8 @@ impl AccountUnlockKey {
     }
 }
 
-/// 這把 Account Unlock Key 解不開 Account 私鑰。不透露原因：可能是密碼或 Secret Key 錯，
-/// 也可能是封存的金鑰已經過時（換過密碼、輪替或復原）。
+/// 這把 Account Unlock Key 解不開私鑰。不透露原因：可能是密碼或 Secret Key 錯，
+/// 也可能是 Sealed Unlock Key 已經過時（換過密碼、Rotation 或復原）。
 #[derive(Debug, thiserror::Error)]
 #[error("this Account Unlock Key does not open the account")]
 pub struct WrongUnlockKey;
@@ -115,7 +117,8 @@ fn parse_secret_key(secret_key: &str) -> Result<Zeroizing<[u8; codes::RAW_LEN]>>
     Ok(Zeroizing::new(codes::parse_secret_key(secret_key).map_err(|_| anyhow::anyhow!("malformed Secret Key"))?))
 }
 
-fn derive(master_password: &str, sk_raw: &[u8], salt: &[u8; kdf::SALT_LEN], params: KdfParams) -> Result<AccountUnlockKey> {
+/// Argon2id 加 HKDF：由已解析的各部分推導 Account Unlock Key。
+fn derive_from_parts(master_password: &str, sk_raw: &[u8; codes::RAW_LEN], salt: &[u8; kdf::SALT_LEN], params: KdfParams) -> Result<AccountUnlockKey> {
     Ok(AccountUnlockKey(kdf::derive_account_unlock_key(&password_bytes(master_password), sk_raw, salt, params)?))
 }
 
@@ -125,17 +128,24 @@ fn encrypt_private_key(unlock_key: &AccountUnlockKey, keys: &AccountKeys) -> Res
     Ok(BASE64.encode(&aead::encrypt(&unlock_key.0, &aad_unlock(&pk, &spk), &keys.to_bundle())?))
 }
 
+/// 以 Recovery Code 加密兩把私鑰，結果放進 `recovery_wrapped_private_key`。
+fn encrypt_recovery_wrapped(rc_raw: &[u8; codes::RAW_LEN], keys: &AccountKeys) -> Result<String> {
+    let (pk, spk) = (keys.public_key().to_bytes(), keys.verifying_key().to_bytes());
+    Ok(BASE64.encode(&aead::encrypt(&codes::recovery_key(rc_raw), &aad_recovery(&pk, &spk), &keys.to_bundle())?))
+}
+
 /// 由 Master Password 與 Secret Key 推導這份 Envelope 的 Account Unlock Key。會先檢查 KDF 參數範圍。
 pub fn derive_unlock_key(e: &AccountEnvelope, master_password: &str, secret_key: &str) -> Result<AccountUnlockKey> {
     let params = params_of(e);
     validate_kdf_params(&params)?;
-    derive_with_params(e, master_password, secret_key, params)
+    derive_unlock_key_unchecked(e, master_password, secret_key, params)
 }
 
-fn derive_with_params(e: &AccountEnvelope, master_password: &str, secret_key: &str, params: KdfParams) -> Result<AccountUnlockKey> {
+/// 同 [`derive_unlock_key`]，但不檢查 KDF 參數範圍（呼叫端已檢查，或測試用的低成本參數）。
+fn derive_unlock_key_unchecked(e: &AccountEnvelope, master_password: &str, secret_key: &str, params: KdfParams) -> Result<AccountUnlockKey> {
     let sk_raw = parse_secret_key(secret_key)?;
     let salt: [u8; kdf::SALT_LEN] = decode(&e.kdf_salt, "salt")?.try_into().map_err(|_| anyhow::anyhow!("account data is corrupt: salt"))?;
-    derive(master_password, &*sk_raw, &salt, params)
+    derive_from_parts(master_password, &sk_raw, &salt, params)
 }
 
 /// 簽章訊息；`version` 是這份 Envelope 在伺服器上的版本（註冊為 1，每次更新加 1）。
@@ -192,17 +202,14 @@ fn seal_account(keys: AccountKeys, master_password: &str, params: KdfParams, ver
     let rc_raw = Zeroizing::new(rc_raw);
 
     let salt = kdf::random_salt()?;
-    let unlock_key = derive(master_password, &*sk_raw, &salt, params)?;
-    let pk = keys.public_key().to_bytes();
-    let spk = keys.verifying_key().to_bytes();
-    let recovery = aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &keys.to_bundle())?;
+    let unlock_key = derive_from_parts(master_password, &sk_raw, &salt, params)?;
 
     let mut envelope = AccountEnvelope {
         schema_version: SCHEMA_VERSION,
-        public_key: BASE64.encode(&pk),
-        signing_public_key: BASE64.encode(&spk),
+        public_key: BASE64.encode(&keys.public_key().to_bytes()),
+        signing_public_key: BASE64.encode(&keys.verifying_key().to_bytes()),
         encrypted_private_key: encrypt_private_key(&unlock_key, &keys)?,
-        recovery_wrapped_private_key: BASE64.encode(&recovery),
+        recovery_wrapped_private_key: encrypt_recovery_wrapped(&rc_raw, &keys)?,
         kdf_salt: BASE64.encode(&salt),
         kdf_memory_kib: params.memory_kib,
         kdf_iterations: params.iterations,
@@ -221,7 +228,7 @@ pub fn change_password(e: &AccountEnvelope, keys: &AccountKeys, secret_key: &str
     check_password(new_master_password)?;
     let sk_raw = parse_secret_key(secret_key)?;
     let salt = kdf::random_salt()?;
-    let unlock_key = derive(new_master_password, &*sk_raw, &salt, params)?;
+    let unlock_key = derive_from_parts(new_master_password, &sk_raw, &salt, params)?;
     let mut n = e.clone();
     n.encrypted_private_key = encrypt_private_key(&unlock_key, keys)?;
     n.kdf_salt = BASE64.encode(&salt);
@@ -254,16 +261,15 @@ pub fn finish_rotation(e: &AccountEnvelope, version: u64, master_password: &str,
 pub fn finish_rotation_unchecked(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, recovery_code: &str) -> Result<(AccountEnvelope, AccountKeys)> {
     let params = params_of(e);
     // 憑證必須先能解開「現在」的兩個區塊：避免輸入錯誤的 Recovery Code 之後，把一個永遠解不開的復原區塊寫上伺服器。
-    let keys = unlock_with_params(e, version, master_password, secret_key, params)?;
+    // salt 不變，所以解鎖時推導出的 Account Unlock Key 可以直接用來重新加密。
+    let (keys, unlock_key) = unlock_with_params(e, version, master_password, secret_key, params)?;
     unlock_with_recovery(e, version, recovery_code)?;
     let new_version = version + 1;
     let clean = keys.without_legacy()?;
     let rc_raw = Zeroizing::new(codes::parse_recovery_code(recovery_code).map_err(|_| anyhow::anyhow!("malformed Recovery Code"))?);
-    let unlock_key = derive_with_params(e, master_password, secret_key, params)?;
-    let (pk, spk) = (clean.public_key().to_bytes(), clean.verifying_key().to_bytes());
     let mut n = e.clone();
     n.encrypted_private_key = encrypt_private_key(&unlock_key, &clean)?;
-    n.recovery_wrapped_private_key = BASE64.encode(&aead::encrypt(&codes::recovery_key(&rc_raw), &aad_recovery(&pk, &spk), &clean.to_bundle())?);
+    n.recovery_wrapped_private_key = encrypt_recovery_wrapped(&rc_raw, &clean)?;
     n.rotation_signature = None;
     sign_envelope(&mut n, new_version, &clean)?;
     // 新舊兩個區塊都必須能用給定的憑證解開，否則使用者會被鎖死：寫出之前先自我驗證。
@@ -275,20 +281,27 @@ pub fn finish_rotation_unchecked(e: &AccountEnvelope, version: u64, master_passw
 /// 以 Master Password 與 Secret Key 解開金鑰。密碼或 Secret Key 錯誤時，錯誤訊息不區分是哪一個。
 /// `version` 是伺服器回報的版本，簽章包含它。
 pub fn unlock(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str) -> Result<AccountKeys> {
+    Ok(unlock_returning_key(e, version, master_password, secret_key)?.0)
+}
+
+/// 同 [`unlock`]，另外交出推導出的 Account Unlock Key，讓 Quick Unlock 封存它，而不必再跑一次 KDF。
+pub fn unlock_returning_key(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str) -> Result<(AccountKeys, AccountUnlockKey)> {
     let params = params_of(e);
     validate_kdf_params(&params)?;
     unlock_with_params(e, version, master_password, secret_key, params)
 }
 
-fn unlock_with_params(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, params: KdfParams) -> Result<AccountKeys> {
+fn unlock_with_params(e: &AccountEnvelope, version: u64, master_password: &str, secret_key: &str, params: KdfParams) -> Result<(AccountKeys, AccountUnlockKey)> {
+    // unlock_with_key 也會檢查；這裡先檢查，不支援的格式就不必白跑昂貴的 KDF。
     if e.schema_version != SCHEMA_VERSION {
         bail!("unsupported account schema_version {}", e.schema_version);
     }
-    let key = derive_with_params(e, master_password, secret_key, params)?;
-    unlock_with_key(e, version, &key).map_err(|err| match err.downcast_ref::<WrongUnlockKey>() {
+    let key = derive_unlock_key_unchecked(e, master_password, secret_key, params)?;
+    let keys = unlock_with_key(e, version, &key).map_err(|err| match err.downcast_ref::<WrongUnlockKey>() {
         Some(_) => anyhow::anyhow!("wrong Master Password or Secret Key"),
         None => err,
-    })
+    })?;
+    Ok((keys, key))
 }
 
 /// 以 Account Unlock Key 直接解開金鑰，不經過 KDF。金鑰解不開時回傳 [`WrongUnlockKey`]（可用 `downcast_ref` 辨認）；
@@ -338,13 +351,13 @@ mod tests {
     }
     // 測試用的低成本參數低於客戶端下限，直接走 unlock 會被拒絕，所以用 unlock_unchecked 繞過範圍檢查。
     fn unlock_unchecked(e: &AccountEnvelope, version: u64, pw: &str, sk: &str) -> Result<AccountKeys> {
-        unlock_with_params(e, version, pw, sk, params_of(e))
+        Ok(unlock_with_params(e, version, pw, sk, params_of(e))?.0)
     }
 
     #[test]
     fn unlock_key_opens_the_account_without_the_password() {
         let r = register(PW, fast()).unwrap();
-        let key = derive_with_params(&r.envelope, PW, &r.secret_key, fast()).unwrap();
+        let key = derive_unlock_key_unchecked(&r.envelope, PW, &r.secret_key, fast()).unwrap();
         let keys = unlock_with_key(&r.envelope, 1, &key).unwrap();
         assert_eq!(BASE64.encode(&keys.public_key().to_bytes()), r.envelope.public_key);
         // 取回的金鑰（例如由 Quick Unlock 解封）只是 32 bytes，重建後同樣有效。
@@ -352,6 +365,21 @@ mod tests {
         assert!(unlock_with_key(&r.envelope, 1, &restored).is_ok());
         // 簽章檢查仍然生效：版本不符就拒絕。
         assert!(unlock_with_key(&r.envelope, 2, &key).is_err());
+    }
+
+    #[test]
+    fn unlocking_with_the_master_password_hands_over_the_unlock_key() {
+        let r = register(PW, fast()).unwrap();
+        let (keys, key) = unlock_with_params(&r.envelope, 1, PW, &r.secret_key, fast()).unwrap();
+        assert_eq!(BASE64.encode(&keys.public_key().to_bytes()), r.envelope.public_key);
+        // 交出的金鑰之後單獨就能解鎖（Quick Unlock 封存的就是它）。
+        assert!(unlock_with_key(&r.envelope, 1, &key).is_ok());
+        // 打錯密碼時，交出金鑰的版本也回報同一句、不辨識成 WrongUnlockKey。
+        let err = unlock_with_params(&r.envelope, 1, "another long password", &r.secret_key, fast()).err().unwrap();
+        assert_eq!(err.to_string(), "wrong Master Password or Secret Key");
+        assert!(err.downcast_ref::<WrongUnlockKey>().is_none());
+        // 公開版本照樣拒絕過弱的 KDF 參數。
+        assert!(unlock_returning_key(&r.envelope, 1, PW, &r.secret_key).is_err());
     }
 
     #[test]
@@ -368,11 +396,11 @@ mod tests {
     #[test]
     fn changing_the_password_retires_the_old_unlock_key() {
         let r = register(PW, fast()).unwrap();
-        let old_key = derive_with_params(&r.envelope, PW, &r.secret_key, fast()).unwrap();
+        let old_key = derive_unlock_key_unchecked(&r.envelope, PW, &r.secret_key, fast()).unwrap();
         let changed = change_password(&r.envelope, &r.keys, &r.secret_key, "a different long password", fast(), 2).unwrap();
         let err = unlock_with_key(&changed, 2, &old_key).err().unwrap();
         assert!(err.downcast_ref::<WrongUnlockKey>().is_some());
-        let new_key = derive_with_params(&changed, "a different long password", &r.secret_key, fast()).unwrap();
+        let new_key = derive_unlock_key_unchecked(&changed, "a different long password", &r.secret_key, fast()).unwrap();
         assert!(unlock_with_key(&changed, 2, &new_key).is_ok());
     }
 
