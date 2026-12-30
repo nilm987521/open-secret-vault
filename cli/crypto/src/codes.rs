@@ -8,7 +8,7 @@ use sha2::Sha256;
 
 pub const SECRET_KEY_PREFIX: &str = "OSV1";
 pub const RECOVERY_CODE_PREFIX: &str = "OSVR1";
-const RAW_LEN: usize = 16;
+pub const RAW_LEN: usize = 16;
 
 fn generate(prefix: &str) -> Result<(String, [u8; RAW_LEN]), Error> {
     let mut raw = [0u8; RAW_LEN];
