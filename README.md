@@ -122,8 +122,25 @@ osv vault rotate-key team
 | `invitations [accept]` | 列出與接受別人的邀請 |
 | `vault rotate-key` | 輪替單一 Vault 的 Vault Key（移除成員之後） |
 | `verify` | 驗證每個版本的簽章與雜湊鏈 |
+| `completion <shell>` | 輸出 shell 的 tab 補全腳本（見下方） |
 
 完整說明用 `osv --help` 與 `osv <指令> --help`。
+
+### Tab 補全
+
+`osv completion <shell>` 輸出補全腳本，支援 bash、zsh、fish、elvish、powershell。補全子指令、選項、檔案路徑，以及 **Vault 名稱、Item 標題與 Secret Reference**（`op://personal/DB%20Prod/password` 一段一段補）。
+
+```sh
+osv completion bash > ~/.local/share/bash-completion/completions/osv     # bash（需要 bash-completion）
+osv completion zsh  > ~/.zfunc/_osv                                      # zsh：~/.zshrc 先加 fpath+=~/.zfunc，再 autoload -U compinit && compinit
+osv completion fish > ~/.config/fish/completions/osv.fish               # fish
+```
+
+- 腳本按 Tab 時會呼叫產生它的那個 `osv`（記的是絕對路徑）。搬動或升級 `osv` 之後重新產生一次。
+- Vault 與 Item 只在**已解鎖**時補全，資料和 `osv item list` 一樣驗證過簽章；鎖定、沒登入或伺服器 5 秒內沒回應就不補，不會啟動 agent、不會要求輸入，也不會寫入 Seen-state。補全只看標題與欄位名稱，不會讀出欄位的值，但標題會出現在終端機的候選清單裡。每次補全都算一次使用，agent 的閒置自動鎖定會重新計時。
+- 同名的 Vault 或 Item 以 ID 補全（說明裡附名稱），因為 `osv` 遇到同名本來就要求用 ID。名稱裡有控制字元的也只以 ID 提供。
+- bash：名稱裡的空白以反斜線跳脫（`DB\ Prod`）；以引號開頭（`"DB P`）也可以。
+- 實際在 bash 與 fish 測過；zsh、elvish、powershell 只確認過能產生腳本。
 
 ### 設定
 

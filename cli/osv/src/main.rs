@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
 use osv::{keys::AccountKeys, token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
@@ -43,6 +43,7 @@ enum MemberCmd {
     /// 邀請成員。先印出對方的 Fingerprint，要求你輸入「對方在伺服器以外的管道告訴你的」Fingerprint
     Add {
         /// Vault 名稱或 ID
+        #[arg(add = vault_completer())]
         vault: String,
         /// 對方用 `osv account share-code` 給你的 Share Code
         share_code: String,
@@ -54,9 +55,13 @@ enum MemberCmd {
         fingerprint: Option<String>,
     },
     /// 列出成員、角色與各自的 Fingerprint
-    List { vault: String },
+    List {
+        #[arg(add = vault_completer())]
+        vault: String,
+    },
     /// 重新認可一位輪替過帳號金鑰（`osv rotate`）的成員：核對他「新」的 Fingerprint，換掉名單裡的公鑰
     Rekey {
+        #[arg(add = vault_completer())]
         vault: String,
         /// 對方輪替之後印出的新 Share Code
         share_code: String,
@@ -67,6 +72,7 @@ enum MemberCmd {
     /// 移除成員（只有 owner）。對方立刻讀不到這個 Vault，但他手上的 Vault Key 仍然有效，
     /// 所以之後請執行 `osv vault rotate-key`
     Remove {
+        #[arg(add = vault_completer())]
         vault: String,
         /// 成員的 entity ID（見 `osv member list`）
         entity: String,
@@ -90,10 +96,10 @@ enum Cmd {
     /// 註冊 Account：產生 Secret Key 與 Recovery Code，並輸出 Emergency Kit
     Register {
         /// Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
-        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        #[arg(long, default_value = "osv-emergency-kit.txt", value_hint = ValueHint::FilePath)]
         kit_path: PathBuf,
         /// Recovery Code 的輸出路徑。刻意與 Emergency Kit 分開成另一個檔案，請分開保管
-        #[arg(long, default_value = "osv-recovery-code.txt")]
+        #[arg(long, default_value = "osv-recovery-code.txt", value_hint = ValueHint::FilePath)]
         recovery_path: PathBuf,
         /// 從標準輸入讀取 Master Password（單行），不做互動提示
         #[arg(long)]
@@ -102,10 +108,10 @@ enum Cmd {
     /// 忘記 Master Password 或遺失 Secret Key 時，用 Recovery Code 復原並重新設定
     Recover {
         /// 新 Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
-        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        #[arg(long, default_value = "osv-emergency-kit.txt", value_hint = ValueHint::FilePath)]
         kit_path: PathBuf,
         /// Recovery Code 的輸出路徑。刻意與 Emergency Kit 分開成另一個檔案，請分開保管
-        #[arg(long, default_value = "osv-recovery-code.txt")]
+        #[arg(long, default_value = "osv-recovery-code.txt", value_hint = ValueHint::FilePath)]
         recovery_path: PathBuf,
         /// 從標準輸入讀取：第一行 Recovery Code，第二行新的 Master Password
         #[arg(long)]
@@ -124,10 +130,10 @@ enum Cmd {
     /// 懷疑 Recovery Code、Secret Key 或金鑰外洩時使用。舊的歷史版本仍可讀。
     Rotate {
         /// 新 Emergency Kit 的輸出路徑（不可覆蓋既有檔案）
-        #[arg(long, default_value = "osv-emergency-kit.txt")]
+        #[arg(long, default_value = "osv-emergency-kit.txt", value_hint = ValueHint::FilePath)]
         kit_path: PathBuf,
         /// 新 Recovery Code 的輸出路徑
-        #[arg(long, default_value = "osv-recovery-code.txt")]
+        #[arg(long, default_value = "osv-recovery-code.txt", value_hint = ValueHint::FilePath)]
         recovery_path: PathBuf,
         /// 接續上一次中斷的輪替（會要求輸入新的 Recovery Code）
         #[arg(long)]
@@ -153,6 +159,7 @@ enum Cmd {
     /// 驗證 Vault 內每個 Item、每個版本的簽章與雜湊鏈，並更新本機的 Seen-state
     Verify {
         /// Vault 名稱或 ID；省略則驗證所有 Vault
+        #[arg(add = vault_completer())]
         vault: Option<String>,
     },
     /// 管理本機記錄的「見過的版本」（用來發現伺服器回滾或隱藏資料）
@@ -162,6 +169,7 @@ enum Cmd {
     },
     /// 讀取 Secret Reference（op://vault/item/field）指向的值
     Read {
+        #[arg(add = reference_completer())]
         reference: String,
         /// 不在輸出結尾加換行
         #[arg(short = 'n', long)]
@@ -170,9 +178,9 @@ enum Cmd {
     /// 執行指令，並把環境變數中的 Secret Reference 換成實際的值
     Run {
         /// 額外從檔案載入環境變數（NAME=值，值可為 Secret Reference）
-        #[arg(long = "env-file")]
+        #[arg(long = "env-file", value_hint = ValueHint::FilePath)]
         env_files: Vec<PathBuf>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1..)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1.., value_hint = ValueHint::CommandWithArguments)]
         command: Vec<String>,
     },
     /// 從其他密碼管理工具匯入
@@ -210,15 +218,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// 輸出 shell 的 tab 補全腳本（bash、zsh、fish、elvish、powershell）
+    ///
+    /// 例：`osv completion bash > ~/.local/share/bash-completion/completions/osv`
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Subcommand)]
 enum ImportCmd {
     /// 匯入 CSV（認得 1Password、Chrome、Bitwarden 等常見欄名）
     Csv {
+        #[arg(value_hint = ValueHint::FilePath)]
         file: PathBuf,
         /// 匯入到哪個 Vault（名稱或 ID）
-        #[arg(long)]
+        #[arg(long, add = vault_completer())]
         vault: String,
         /// 所有 Item 的類型；省略時依內容判斷（有帳號、密碼、網址或 OTP 為 login，否則 secure-note）
         #[arg(long = "type")]
@@ -246,16 +262,24 @@ enum VaultCmd {
     Create { name: String },
     /// 輪替單一 Vault 的 Vault Key（只有 owner）：重新包裝給目前的成員、重新加密每個 Item，並清除「尚未輪替」的提醒。
     /// 移除成員之後執行，被移除的人手上的舊 Vault Key 就解不開之後的內容。中斷後重跑同一個指令即可接續
-    RotateKey { vault: String },
+    RotateKey {
+        #[arg(add = vault_completer())]
+        vault: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum ItemCmd {
     /// 列出 Vault 中的 Item
-    List { vault: String },
+    List {
+        #[arg(add = vault_completer())]
+        vault: String,
+    },
     /// 顯示 Item（機密欄位預設遮蔽）
     Get {
+        #[arg(add = vault_completer())]
         vault: String,
+        #[arg(add = item_completer())]
         item: String,
         /// 讀取指定的歷史版本
         #[arg(long)]
@@ -269,6 +293,7 @@ enum ItemCmd {
     },
     /// 建立 Item
     Create {
+        #[arg(add = vault_completer())]
         vault: String,
         #[arg(long)]
         title: String,
@@ -282,7 +307,9 @@ enum ItemCmd {
     },
     /// 修改 Item；有人同時修改時會自動合併不重疊的欄位
     Edit {
+        #[arg(add = vault_completer())]
         vault: String,
+        #[arg(add = item_completer())]
         item: String,
         #[arg(long)]
         title: Option<String>,
@@ -300,7 +327,9 @@ enum ItemCmd {
     },
     /// 刪除 Item（歷史版本保留）
     Delete {
+        #[arg(add = vault_completer())]
         vault: String,
+        #[arg(add = item_completer())]
         item: String,
         #[arg(long)]
         yes: bool,
@@ -311,7 +340,7 @@ enum ItemCmd {
 enum AgentCmd {
     /// 在前景執行 agent（通常由 osv 自動啟動）
     Run {
-        #[arg(long)]
+        #[arg(long, value_hint = ValueHint::FilePath)]
         socket: Option<PathBuf>,
         #[arg(long)]
         idle_secs: Option<u64>,
@@ -319,18 +348,25 @@ enum AgentCmd {
 }
 
 fn main() -> Result<()> {
+    // 金鑰與密碼會出現在這個行程的記憶體中：不允許 core dump，也不允許同使用者的行程 ptrace 它。
+    // 補全也會解密標題，所以在處理補全請求之前就要做。
+    server::harden_process();
+    completion::handle();
     let cli = Cli::parse();
     // Rust 預設忽略 SIGPIPE，`osv status | head` 這類管線會讓 println! panic。一般指令恢復預設行為；
     // agent 不能這樣做，否則客戶端中途斷線就會讓它被訊號殺死。
     if !matches!(cli.cmd, Cmd::Agent { .. }) {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
-    // 金鑰與密碼會出現在這個行程的記憶體中：不允許 core dump，也不允許同使用者的行程 ptrace 它。
-    server::harden_process();
+    // 註冊腳本不需要設定檔、伺服器或 agent：設定檔壞掉時也要能產生。
+    if let Cmd::Completion { shell } = cli.cmd {
+        return completion::write_registration(shell, &mut std::io::stdout());
+    }
     let cfg = Config::load(&config::config_file(), cli.address, cli.mount)?;
     let socket = agent::default_socket_path();
 
     match cli.cmd {
+        Cmd::Completion { .. } => unreachable!("handled before loading the config"),
         Cmd::Agent { cmd: AgentCmd::Run { socket: s, idle_secs } } => {
             server::run(server::AgentConfig {
                 socket: s.unwrap_or(socket),
@@ -1133,4 +1169,175 @@ fn import_csv(cfg: &Config, socket: &std::path::Path, file: &std::path::Path, va
     println!("imported {done} item(s) into {:?}", v.meta.name);
     println!("{} still holds your passwords in plain text; delete it securely once you have checked the import.", file.display());
     Ok(())
+}
+
+use completion::{item_completer, reference_completer, vault_completer};
+
+/// Tab 補全：子指令與選項由 clap 依指令定義回答；Vault、Item 與 Secret Reference 向 agent 與 OpenBao 查詢。
+mod completion {
+    use super::*;
+    use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+    use std::{ffi::{OsStr, OsString}, sync::mpsc};
+
+    /// 補全最多等這麼久。伺服器很慢或連不上時，寧可沒有候選，也不要卡住 shell。
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    pub fn write_registration(shell: clap_complete::Shell, out: &mut dyn std::io::Write) -> Result<()> {
+        let name = shell.to_string();
+        let shells = clap_complete::env::Shells::builtins();
+        let sh = shells.completer(&name).with_context(|| format!("no completion support for {name}"))?;
+        // 回呼用目前這個執行檔的絕對路徑：`./osv` 或不在 PATH 裡的時候也能用。
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "osv".into());
+        let mut script = Vec::new();
+        sh.write_registration("COMPLETE", "osv", "osv", &exe, &mut script)?;
+        let mut script = String::from_utf8(script).context("registration script is not UTF-8")?;
+        if shell == clap_complete::Shell::Bash {
+            // 多傳游標所在那個字的原樣：clap 的腳本只傳 `$2`，看不到開頭的引號，也看不到剛打的冒號。
+            let anchor = "        COMPLETE=\"bash\" \\\n";
+            if !script.contains(anchor) {
+                bail!("unexpected bash registration script from clap_complete; cannot add {}", osv::complete::bash::RAW_WORD_ENV);
+            }
+            script = script.replacen(anchor, &format!("        {}=\"${{COMP_WORDS[COMP_CWORD]}}\" \\\n{anchor}", osv::complete::bash::RAW_WORD_ENV), 1);
+        }
+        out.write_all(script.as_bytes())?;
+        Ok(())
+    }
+
+    /// 這次補全請求的指令列：`osv` 之後的每個字、游標在第幾個字，以及 bash 才需要的修正。
+    struct Request {
+        words: Vec<OsString>,
+        index: usize,
+        bash: Option<osv::complete::bash::Fix>,
+    }
+    static REQUEST: std::sync::OnceLock<Request> = std::sync::OnceLock::new();
+
+    /// shell 按 Tab 時以 `COMPLETE=<shell> osv -- <指令列>` 呼叫我們：回答候選值後直接結束；
+    /// 不是補全請求就返回，照一般指令執行。
+    pub fn handle() {
+        let Some(shell) = std::env::var_os("COMPLETE").filter(|v| !v.is_empty() && v != "0") else { return };
+        let mut args: Vec<OsString> = std::env::args_os().collect();
+        let Some(dash) = args.iter().position(|a| a == "--") else { return };
+        let words: Vec<String> = args[dash + 1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        // bash、zsh、elvish 告訴我們游標在第幾個字；fish、PowerShell 只傳到游標為止。
+        let mut index = std::env::var("_CLAP_COMPLETE_INDEX").ok().and_then(|s| s.parse().ok()).unwrap_or(words.len().saturating_sub(1));
+        let mut bash = None;
+        if shell == "bash" {
+            // bash 在 `:` 斷字，`op://v/i` 會變成 `op`、`:`、`//v/i` 三個字；接回去，clap 才知道在補哪個參數。
+            let raw = std::env::var(osv::complete::bash::RAW_WORD_ENV).ok();
+            let (joined, i, fix) = osv::complete::bash::prepare(&words, index, raw.as_deref());
+            if joined != words {
+                args.truncate(dash + 1);
+                args.extend(joined.into_iter().map(OsString::from));
+            }
+            if i != index {
+                index = i;
+                // SAFETY: 還在初始化階段，沒有其他執行緒。
+                unsafe { std::env::set_var("_CLAP_COMPLETE_INDEX", index.to_string()) };
+            }
+            bash = Some(fix);
+        }
+        let words = args[dash + 1..].to_vec();
+        let _ = REQUEST.set(Request { words, index, bash });
+        let cwd = std::env::current_dir().ok();
+        match clap_complete::CompleteEnv::with_factory(Cli::command).try_complete(args, cwd.as_deref()) {
+            Ok(true) => std::process::exit(0),
+            Ok(false) => {}
+            Err(e) => e.exit(),
+        }
+    }
+
+    /// 解析游標之前的部分，找出最深一層子指令的參數（例如 `item get` 的 vault）以及位址、Mount。
+    fn context() -> Option<clap::ArgMatches> {
+        let r = REQUEST.get()?;
+        let before = &r.words[..r.index.min(r.words.len())];
+        let mut m = Cli::command().ignore_errors(true).try_get_matches_from(before).ok()?;
+        while let Some((_, sub)) = m.subcommand() {
+            m = sub.clone();
+        }
+        Some(m)
+    }
+
+    fn arg(m: &clap::ArgMatches, id: &str) -> Option<String> {
+        m.try_get_one::<String>(id).ok().flatten().cloned()
+    }
+
+    /// 在另一條執行緒裡開 Session 並產生候選值，超過 [`DEADLINE`] 就放棄。
+    /// 不啟動 agent、不提示輸入、不寫回 Seen-state；鎖定、沒登入或出錯時就是沒有候選。
+    fn ask(current: &OsStr, f: fn(&Session, &clap::ArgMatches, &str) -> Result<Vec<osv::complete::Candidate>>) -> Vec<CompletionCandidate> {
+        let Some(current) = current.to_str() else { return vec![] };
+        let bash = REQUEST.get().and_then(|r| r.bash.clone());
+        // bash 把使用者打的原樣（含反斜線跳脫）交給我們；比對前先還原成真正的名稱。
+        let current = match &bash {
+            Some(fix) => fix.typed(current),
+            None => current.to_owned(),
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let run = || -> Result<Vec<osv::complete::Candidate>> {
+                let m = context().context("cannot parse the command line")?;
+                let cfg = Config::load(&config::config_file(), arg(&m, "address"), arg(&m, "mount"))?;
+                let session = open_session(&cfg, &agent::default_socket_path())?;
+                f(&session, &m, &current)
+            };
+            let _ = tx.send(run().unwrap_or_default());
+        });
+        rx.recv_timeout(DEADLINE)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let value = match &bash {
+                    Some(fix) => fix.output(&c.value),
+                    None => c.value,
+                };
+                CompletionCandidate::new(value).help(c.help.map(Into::into))
+            })
+            .collect()
+    }
+
+    pub fn vault_completer() -> ArgValueCompleter {
+        ArgValueCompleter::new(|current: &OsStr| ask(current, |s, _, cur| osv::complete::vaults(s, cur)))
+    }
+
+    pub fn item_completer() -> ArgValueCompleter {
+        ArgValueCompleter::new(|current: &OsStr| {
+            ask(current, |s, m, cur| match arg(m, "vault") {
+                Some(v) => osv::complete::items(s, &v, cur),
+                None => Ok(vec![]),
+            })
+        })
+    }
+
+    pub fn reference_completer() -> ArgValueCompleter {
+        ArgValueCompleter::new(|current: &OsStr| ask(current, |s, _, cur| osv::complete::reference(s, cur)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_shell_gets_a_registration_script() {
+        use clap::ValueEnum;
+        for shell in clap_complete::Shell::value_variants() {
+            let mut out = Vec::new();
+            completion::write_registration(*shell, &mut out).unwrap();
+            let script = String::from_utf8(out).unwrap();
+            assert!(script.contains("COMPLETE"), "{shell} script does not call back into osv");
+            if *shell == clap_complete::Shell::Bash {
+                assert!(script.contains(osv::complete::bash::RAW_WORD_ENV), "bash script lost the raw-word variable");
+            }
+        }
+    }
+
+    #[test]
+    fn completion_takes_a_shell_name() {
+        let cli = Cli::try_parse_from(["osv", "completion", "fish"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Completion { shell: clap_complete::Shell::Fish }));
+    }
 }

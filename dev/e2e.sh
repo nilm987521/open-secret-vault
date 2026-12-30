@@ -94,7 +94,26 @@ printf '# c\nFROM_FILE="op://Personal/DB%%20Prod/username"\nLIT=hello world\n' >
 set +e; $B run -- sh -c 'exit 7'; [ $? = 7 ] || fail "exit code not passed through"; set -e
 rm -f "$W/ran"; X='op://Personal/DB%20Prod/nope' $B run -- touch "$W/ran" >/dev/null 2>&1 && fail "ran with bad reference"
 [ ! -e "$W/ran" ] || fail "command executed despite unresolved reference"
+
+echo "tab completion"
+# fish 的協定最單純：`COMPLETE=fish osv -- <游標之前的字> <目前的字>`，每行一個「值<Tab>說明」。
+comp() { COMPLETE=fish "$B" -- "$@" | cut -f1; }
+STATE_BEFORE=$(find "$OSV_DATA_DIR" -type f -exec sha256sum {} + | sort)
+OUT=$(comp osv item get Personal '')
+[[ "$OUT" == *'DB Prod'* && "$OUT" == *Race* ]] || fail "item titles not completed: $OUT"
+[ "$(comp osv item get P)" = Personal ] || fail "vault name not completed"
+[[ "$(comp osv read 'op://Personal/DB%20Prod/')" == *'op://Personal/DB%20Prod/password'* ]] || fail "reference fields not completed"
+[[ "$(comp osv read 'op://Personal/DB%20Prod/')" != *Sup3r* ]] || fail "completion leaked a field value"
+# bash 在冒號斷字，`op://…` 拆成三個字；補全要接回去，並只回傳冒號之後的部分
+OUT=$(_CLAP_COMPLETE_INDEX=4 _OSV_COMPLETE_RAW_WORD=//Personal/DB%20Prod/pa COMPLETE=bash "$B" -- osv read op : //Personal/DB%20Prod/pa)
+[ "$OUT" = //Personal/DB%20Prod/password ] || fail "bash reference completion: $OUT"
+OUT=$(_CLAP_COMPLETE_INDEX=4 _OSV_COMPLETE_RAW_WORD='DB\ P' COMPLETE=bash "$B" -- osv item get Personal 'DB\ P')
+[ "$OUT" = 'DB\ Prod' ] || fail "bash must escape spaces: $OUT"
+[ "$STATE_BEFORE" = "$(find "$OSV_DATA_DIR" -type f -exec sha256sum {} + | sort)" ] || fail "completion wrote the Seen-state"
+
 $B lock >/dev/null
+[[ "$(comp osv item get Personal '')" != *'DB Prod'* ]] || fail "completion read titles while locked"
+[[ "$($B status)" == *'agent: not running'* ]] || fail "completion started the agent"
 X='op://Personal/DB%20Prod/username' $B run -- touch "$W/ran" >/dev/null 2>&1 && fail "ran while locked"
 [ ! -e "$W/ran" ] || fail "command executed while locked"
 $B run -- touch "$W/ran" || fail "run without references must work while locked"

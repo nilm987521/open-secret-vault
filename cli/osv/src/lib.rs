@@ -3,6 +3,7 @@
 pub mod account;
 pub mod agent;
 pub mod api;
+pub mod complete;
 pub mod config;
 pub mod import;
 pub mod item;
