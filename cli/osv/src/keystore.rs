@@ -52,17 +52,23 @@ impl SecretStore for KeyringStore {
     }
 }
 
+/// 資料目錄下每個 profile 一個私人檔案：目錄 0700、檔案 0600、原子寫入，權限過寬就拒讀。
+/// Secret Key 的備援與 Sealed Unlock Key 都用它，只差在檔名前綴。
 pub struct FileStore {
     dir: PathBuf,
+    prefix: &'static str,
 }
 
 impl FileStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self::with_prefix(dir, "secret-key")
+    }
+    pub fn with_prefix(dir: PathBuf, prefix: &'static str) -> Self {
+        Self { dir, prefix }
     }
     fn path(&self, profile: &str) -> PathBuf {
         // profile 含 URL 字元，以十六進位轉成安全的檔名。
-        self.dir.join(format!("secret-key.{}", data_encoding::HEXLOWER.encode(profile.as_bytes())))
+        self.dir.join(format!("{}.{}", self.prefix, data_encoding::HEXLOWER.encode(profile.as_bytes())))
     }
 }
 

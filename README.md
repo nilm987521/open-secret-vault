@@ -110,6 +110,7 @@ osv vault rotate-key team
 | 指令 | 用途 |
 | --- | --- |
 | `register`、`unlock`、`lock`、`status` | 建立帳號、解鎖、鎖定、查看狀態 |
+| `quick-unlock enable/disable` | 在這台裝置啟用或停用 Quick Unlock（見下方，尚在開發中） |
 | `login`、`logout` | OIDC 登入 OpenBao（只管 token，不解鎖） |
 | `vault list/create`、`item list/get/create/edit/delete` | 管理 Vault 與 Item；`item get --version N` 讀歷史版本 |
 | `read`、`run` | 以 Secret Reference（`op://vault/item/field`）讀取或注入環境變數 |
@@ -125,6 +126,15 @@ osv vault rotate-key team
 | `completion <shell>` | 輸出 shell 的 tab 補全腳本（見下方） |
 
 完整說明用 `osv --help` 與 `osv <指令> --help`。
+
+### Quick Unlock（開發中）
+
+在硬體會驗證本人的裝置上，`osv quick-unlock enable` 輸入一次 Master Password，把 Account Unlock Key 封存在這台裝置（Sealed Unlock Key）；之後 `osv unlock` 改由硬體驗證取回它，不必再輸入 Master Password 與 Secret Key。`osv quick-unlock disable` 刪除封存的資料。設計見 [ADR-0006](docs/adr/0006-quick-unlock-sealed-on-device.md)。
+
+- 預設關閉，每台裝置各自啟用；只存在這台裝置，伺服器不知道、也不需要任何設定。
+- `osv lock` 與 agent 的閒置鎖定照舊清除記憶體中的金鑰，但不刪除 Sealed Unlock Key。
+- `--password-stdin` 永遠不走 Quick Unlock，腳本不會跳出驗證。任何一步不成功都印出原因並改問 Master Password。
+- 目前只有測試用的後端；原生 Linux 的 TPM 加 Unlock PIN、WSL 的 Windows Hello 尚未完成，在這些裝置上 `enable` 會說明「尚未支援」。
 
 ### Tab 補全
 
@@ -167,6 +177,7 @@ osv completion fish > ~/.config/fish/completions/osv.fish               # fish
 ```sh
 (cd plugin && go vet ./... && go test -race ./...)
 (cd cli && cargo clippy --all-targets && cargo test)
+(cd cli && cargo build --features osv/test-sealer)  # e2e 的 Quick Unlock 段落要用測試用的封存後端
 dev/e2e.sh        # 在真實的 OpenBao 上跑完整流程，包含攻擊情境
 dev/e2e-sharing.sh # 四位使用者加一個惡意伺服器（改寫回應的代理）：共享與攻擊情境
 dev/e2e-oidc.sh   # 以 Dex 代替 Google 測試 OIDC 登入（兩個身分）

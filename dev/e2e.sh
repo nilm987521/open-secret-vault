@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 端對端測試：啟動 dev 環境、以真實的 osv 與外掛走完註冊、Vault、Item 與並行修改。
-# 需要 docker、curl、python3，並已執行 `cargo build --manifest-path ../cli/Cargo.toml`。
+# 需要 docker、curl、python3，並已執行 `cargo build --manifest-path ../cli/Cargo.toml --features osv/test-sealer`
+# （Quick Unlock 那一段要用只存在於測試建置的假封存後端）。
 # 會暫時寫入作業系統的 keyring，但使用獨立的 service 名稱（osv-e2e-*），結束時只清除它自己，不碰真正的項目。
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -58,6 +59,43 @@ OUT=$($B item get personal "$OTPID")
 [[ "$($B item get personal "$OTPID" --reveal)" == *SEEDSEEDSEED* ]] || fail "--reveal does not show the otp"
 [ "$($B item get personal "$OTPID" --field 2fa)" = "otpauth://totp/x?secret=SEEDSEEDSEED" ] || fail "--field does not return the otp"
 $B item delete personal "$OTPID" --yes >/dev/null
+
+echo "quick unlock (test backend)"
+# 以假的封存後端（只在 --features test-sealer 的建置中存在）走完 enable → Quick Unlock → disable。
+QU() { OSV_TEST_SEALER=1 "$@"; }
+qu_files() { find "$W/data" -maxdepth 1 -name 'quick-unlock.*' | wc -l; }
+TH="X-Vault-Token: $OSV_TOKEN"
+account_data() { curl -sf -H "$TH" "$A/osv/accounts/me" | python3 -c "import json,sys;print(json.dumps(json.load(sys.stdin)['data'],sort_keys=True))"; }
+ACCT_BEFORE=$(account_data)
+VAULTS_BEFORE=$($B vault list)
+# 沒有能驗證本人的硬體（這裡：沒選假後端）就拒絕並說明原因，不寫任何檔案
+OUT=$(echo "$PW" | $B quick-unlock enable --password-stdin 2>&1) && fail "enable without a backend succeeded"
+[[ "$OUT" == *"not available"* ]] || fail "no reason given when Quick Unlock is unavailable: $OUT"
+OUT=$(QU $B quick-unlock enable --password-stdin <<<"wrong master password" 2>&1) && fail "enable accepted a wrong Master Password"
+[[ "$OUT" == *"wrong Master Password"* ]] || fail "wrong reason for a bad Master Password: $OUT"
+[ "$(qu_files)" = 0 ] || fail "a failed enable left a Sealed Unlock Key behind"
+OUT=$(QU $B quick-unlock enable --password-stdin <<<"$PW" 2>&1) || fail "enable failed (is osv built with --features osv/test-sealer?): $OUT"
+[ "$(qu_files)" = 1 ] || fail "enable did not write a Sealed Unlock Key"
+QF=$(find "$W/data" -maxdepth 1 -name 'quick-unlock.*')
+[ "$(stat -c %a "$QF")" = 600 ] || fail "Sealed Unlock Key is not private"
+grep -q "$PW" "$QF" && fail "the Master Password is in the Sealed Unlock Key file"
+# 解鎖不讀標準輸入：要是它問了 Master Password，就會讀到空字串而失敗
+$B lock >/dev/null
+OUT=$(QU $B unlock </dev/null 2>&1) || fail "Quick Unlock failed: $OUT"
+[[ "$OUT" == *"Quick Unlock"* ]] || fail "unlock did not say it used Quick Unlock: $OUT"
+[ "$($B item get personal "$ID" --field username)" = u ] || fail "cannot read an Item after Quick Unlock"
+# 伺服器上沒有任何與 Quick Unlock 相關的新資料
+[ "$(account_data)" = "$ACCT_BEFORE" ] || fail "enabling Quick Unlock changed the account on the server"
+[ "$($B vault list)" = "$VAULTS_BEFORE" ] || fail "enabling Quick Unlock changed the vaults on the server"
+# 權限過寬的 Sealed Unlock Key 不讀（退回 Master Password，這裡沒有輸入所以失敗）
+$B lock >/dev/null; chmod 644 "$QF"
+QU $B unlock </dev/null >/dev/null 2>&1 && fail "a world-readable Sealed Unlock Key was used"
+chmod 600 "$QF"
+QU $B quick-unlock disable >/dev/null || fail "disable failed"
+[ "$(qu_files)" = 0 ] || fail "disable left the Sealed Unlock Key behind"
+$B lock >/dev/null
+QU $B unlock </dev/null >/dev/null 2>&1 && fail "unlocked without the Master Password after disable"
+echo "$PW" | $B unlock --password-stdin >/dev/null
 
 echo "concurrent edit, different fields: merged"
 ( { sleep 2; echo A-password; } | $B item edit personal "$ID" --field concealed:password >"$W/a.txt" 2>&1 & )

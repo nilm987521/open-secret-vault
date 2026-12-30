@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+# 測試用的假封存後端（Quick Unlock）。只給 dev/e2e.sh 用；release 建置絕不開啟。
+test-sealer = []
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }

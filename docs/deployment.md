@@ -198,6 +198,7 @@ osv verify
 3. `osv login` → `osv register` → `osv unlock`。
 4. **Emergency Kit（Secret Key）與 Recovery Code 要印出來或移到離線處、分開存放，然後刪掉檔案。** 拿到 Recovery Code 的人不需要密碼就能解鎖；兩者都遺失就無法復原，管理者也幫不上忙（零知識）。
 5. 要共享 Vault 的人請先讀 README 的「共享 Vault」：指紋一定要在電話或當面核對。
+6. Quick Unlock（以 TPM 或 Windows Hello 代替每次輸入 Master Password）完全在使用者的裝置上，伺服器不需要任何設定，也看不到誰啟用了它。
 
 ## 營運
 

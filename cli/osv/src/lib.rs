@@ -11,6 +11,7 @@ pub mod keys;
 pub mod seen;
 pub mod keystore;
 pub mod oidc;
+pub mod quick_unlock;
 pub mod kit;
 pub mod reference;
 pub mod resolve;

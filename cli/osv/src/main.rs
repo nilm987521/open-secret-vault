@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 use anyhow::{Context, bail};
 use crypto::kdf::KdfParams;
-use osv::{keys::AccountKeys, token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
+use osv::{keys::AccountKeys, token, session, seen::{self, SeenState}, reference::{self, Reference}, resolve::Resolver, item::{Field, FieldType, Item}, session::Session, account, quick_unlock, agent::{self, client::Client, server}, api::{Api, Settled}, config::{self, Config}, keystore::{self, Location}, kit};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 use std::{path::PathBuf, time::Duration};
@@ -213,6 +213,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ItemCmd,
     },
+    /// Quick Unlock：在硬體會驗證本人的裝置上，以硬體驗證取代輸入 Master Password
+    QuickUnlock {
+        #[command(subcommand)]
+        cmd: QuickUnlockCmd,
+    },
     /// 本地 agent
     Agent {
         #[command(subcommand)]
@@ -225,6 +230,18 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand)]
+enum QuickUnlockCmd {
+    /// 在這台裝置啟用：輸入一次 Master Password，把 Account Unlock Key 封存在這台裝置的硬體裡
+    Enable {
+        /// 從標準輸入讀取 Master Password；本機沒有 Secret Key 時再讀第二行作為 Secret Key
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// 停用：刪除這台裝置的 Sealed Unlock Key，之後解鎖要輸入 Master Password
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -387,6 +404,12 @@ fn main() -> Result<()> {
         Cmd::Rotate { kit_path, recovery_path, resume, password_stdin } => rotate(&cfg, &socket, &Sheets { kit: &kit_path, recovery: &recovery_path }, resume, password_stdin),
         Cmd::Passwd { password_stdin } => passwd(&cfg, &socket, password_stdin),
         Cmd::Unlock { password_stdin, ask_secret_key } => unlock(&cfg, &socket, password_stdin, ask_secret_key),
+        Cmd::QuickUnlock { cmd: QuickUnlockCmd::Enable { password_stdin } } => quick_unlock_enable(&cfg, &socket, password_stdin),
+        Cmd::QuickUnlock { cmd: QuickUnlockCmd::Disable } => {
+            let removed = quick_unlock::remove(&quick_unlock::store(&config::data_dir()), &cfg.profile())?;
+            println!("{}", if removed { "Quick Unlock disabled on this device; unlocking asks for the Master Password again" } else { "Quick Unlock was not enabled on this device" });
+            Ok(())
+        }
         Cmd::Read { reference, no_newline } => {
             let r: Reference = reference.parse()?;
             let s = open_session(&cfg, &socket)?;
@@ -749,7 +772,25 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
     let Some(stored) = api.get_account()? else {
         bail!("no Account on {}; run `osv register` first", cfg.address);
     };
+    // 腳本（--password-stdin）與重新輸入 Secret Key 時不碰 Quick Unlock：不跳出驗證，也不卡住。
+    let quick = if password_stdin || ask_secret_key { None } else { try_quick_unlock(cfg, &stored) };
+    let used_quick = quick.is_some();
+    let keys = match quick {
+        Some(keys) => keys,
+        None => unlock_with_password(cfg, &stored, password_stdin, ask_secret_key)?.0,
+    };
+    remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
 
+    let client = Client::new(socket.to_path_buf());
+    client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
+    client.set(session::AGENT_KEY, &keys.to_bundle())?;
+    println!("{}", if used_quick { "unlocked with Quick Unlock" } else { "unlocked" });
+    Ok(())
+}
+
+/// 以 Master Password 與 Secret Key 解開金鑰，並交出 Account Unlock Key（Quick Unlock 封存用）。
+/// 本機沒有 Secret Key（或 `ask_secret_key`）時會詢問，成功後存起來。
+fn unlock_with_password(cfg: &Config, stored: &osv::api::StoredAccount, password_stdin: bool, ask_secret_key: bool) -> Result<(AccountKeys, account::AccountUnlockKey)> {
     let store = keystore::default_store();
     let (secret_key, known) = match store.get(&cfg.profile())? {
         Some((k, _)) if !ask_secret_key => (k, true),
@@ -766,16 +807,53 @@ fn unlock(cfg: &Config, socket: &std::path::Path, password_stdin: bool, ask_secr
     if (e.kdf_memory_kib, e.kdf_iterations, e.kdf_parallelism) != (64 * 1024, 3, 4) {
         eprintln!("note: this account uses non-default key-derivation settings ({} MiB, {} iterations, {} lanes); unlocking may take a moment", e.kdf_memory_kib / 1024, e.kdf_iterations, e.kdf_parallelism);
     }
-    let keys = account::unlock(&stored.envelope, stored.version, &pw, secret_key.trim())?;
-    remember_account(cfg, stored.version, &stored.envelope)?; // 版本倒退（回滾）會在這裡被發現
-
+    let unlocked = account::unlock_returning_key(&stored.envelope, stored.version, &pw, secret_key.trim())?;
     if !known {
         warn_if_file(store.set(&cfg.profile(), secret_key.trim())?);
     }
-    let client = Client::new(socket.to_path_buf());
-    client.ensure_running(&std::env::current_exe()?, cfg.agent_idle)?;
-    client.set(session::AGENT_KEY, &keys.to_bundle())?;
-    println!("unlocked");
+    Ok(unlocked)
+}
+
+/// 有 Sealed Unlock Key 時以硬體驗證取回 Account Unlock Key 並解開金鑰。任何一步不成功都印出原因、回傳 `None`，
+/// 呼叫端改問 Master Password。
+fn try_quick_unlock(cfg: &Config, stored: &osv::api::StoredAccount) -> Option<AccountKeys> {
+    let fallback = |why: &dyn std::fmt::Display| {
+        eprintln!("Quick Unlock: {why}; asking for the Master Password instead");
+        None
+    };
+    let data = config::data_dir();
+    let file = match quick_unlock::read(&quick_unlock::store(&data), &cfg.profile()) {
+        Ok(Some(f)) => f,
+        Ok(None) => return None,
+        Err(e) => return fallback(&format!("{e:#}")),
+    };
+    let sealer = match quick_unlock::backend(&data) {
+        Ok(s) => s,
+        Err(why) => return fallback(&format!("not available on this device ({why})")),
+    };
+    let contents = match quick_unlock::open(&file, &*sealer, &cfg.profile()) {
+        Ok(c) => c,
+        Err(e) => return fallback(&e),
+    };
+    match account::unlock_with_key(&stored.envelope, stored.version, &contents.unlock_key) {
+        Ok(keys) => Some(keys),
+        Err(e) => fallback(&format!("{e:#}")),
+    }
+}
+
+fn quick_unlock_enable(cfg: &Config, socket: &std::path::Path, password_stdin: bool) -> Result<()> {
+    let data = config::data_dir();
+    let sealer = quick_unlock::backend(&data).map_err(|why| anyhow::anyhow!("Quick Unlock is not available on this device: {why}"))?;
+    let api = Api::new(&cfg.address, &cfg.mount, token::obtain(cfg, socket, true)?.to_string());
+    let Some(stored) = api.get_account()? else {
+        bail!("no Account on {}; run `osv register` first", cfg.address);
+    };
+    let (_, unlock_key) = unlock_with_password(cfg, &stored, password_stdin, false)?;
+    remember_account(cfg, stored.version, &stored.envelope)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let contents = quick_unlock::Contents { profile: cfg.profile(), master_password_at: now, unlock_key };
+    quick_unlock::save(&quick_unlock::store(&data), &*sealer, &contents)?;
+    println!("Quick Unlock enabled on this device with {}. `osv unlock` now asks for that instead of the Master Password.", sealer.description());
     Ok(())
 }
 
