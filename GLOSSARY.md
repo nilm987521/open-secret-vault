@@ -95,8 +95,20 @@ _Avoid_: Re-key（復原也會換 **Secret Key**，但不換金鑰）
 _Avoid_: Sign in, authenticate
 
 **Unlock**:
-**CLI** 在本地用 **Master Password** 與 **Secret Key** 導出金鑰並解開 **Account Key Pair**。與 **Login** 是兩件獨立的事。
+**CLI** 在本地取得 **Account Unlock Key**（用 **Master Password** 與 **Secret Key** 導出，或以 **Quick Unlock** 取回）並解開 **Account Key Pair**。與 **Login** 是兩件獨立的事。
 _Avoid_: Decrypt session, login
+
+**Quick Unlock**:
+以裝置硬體把關的本人驗證（Windows Hello、TPM 加 **Unlock PIN**、Touch ID）取回 **Sealed Unlock Key** 來 **Unlock**，代替輸入 **Master Password**。每台裝置各自啟用；過了期限或 **Account Unlock Key** 改變之後，必須再輸入一次 **Master Password**。
+_Avoid_: Biometric unlock（PIN 也算）, auto unlock, remember me
+
+**Sealed Unlock Key**:
+封存在某一台裝置硬體保護下的 **Account Unlock Key**，只有通過那台裝置的驗證才取得出來。它只存在那台裝置上，**OpenBao** 不知道它的存在。
+_Avoid_: Cached password, remembered password（封存的不是 **Master Password**）
+
+**Unlock PIN**:
+使用者為某台裝置的 **Quick Unlock** 設定的短密碼，由那台裝置的 TPM 檢查並限制猜錯次數，只用於 osv。Windows Hello 自己的 PIN 屬於 Windows，不是 **Unlock PIN**。
+_Avoid_: PIN（單獨使用時會與 **Pin** 混淆）, passcode
 
 ### 共享
 
@@ -114,7 +126,7 @@ _Avoid_: Hash, key ID
 
 **Pin**:
 使用者核對過 **Fingerprint** 之後，本機記下的「這個 entity 的公鑰是這兩把」，存在 **Seen-state** 的檔案裡。之後同一個 entity 的公鑰變了就警告並要求重新核對。它是使用者的信任決定，`osv state reset` 不會清掉；新裝置沒有任何 Pin。
-_Avoid_: Trust, whitelist
+_Avoid_: Trust, whitelist；也不要寫成 PIN（那是 **Unlock PIN**）
 
 **Share Code**:
 `osv account share-code` 輸出的字串，內含版本字首、entity ID、兩把公鑰與校驗碼，由本人交給 owner 以便邀請。接收方一律重新計算 **Fingerprint**，不信任字串裡附的。
