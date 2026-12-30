@@ -15,7 +15,7 @@
 - **共享靠指紋，不靠伺服器。** 成員的公鑰要在電話或當面核對 **Fingerprint** 後才信任並釘在本機，名單由 owner 簽章；伺服器掉包公鑰、塞假 **Vault**、藏起移除紀錄都會被發現。詳見 [ADR-0005](docs/adr/0005-sharing-trust-model.md)。
 - **復原與輪替。** 忘記密碼可以用 Recovery Code 復原；懷疑金鑰外洩時 `osv rotate` 換掉所有金鑰並重新加密。
 
-詞彙見 [GLOSSARY.md](GLOSSARY.md)，設計決定見 [docs/adr](docs/adr)，防得住與防不住的事見 [docs/threat-model.md](docs/threat-model.md)。
+部署步驟見 [docs/deployment.md](docs/deployment.md)。詞彙見 [GLOSSARY.md](GLOSSARY.md)，設計決定見 [docs/adr](docs/adr)，防得住與防不住的事見 [docs/threat-model.md](docs/threat-model.md)。
 
 ## 目錄
 
