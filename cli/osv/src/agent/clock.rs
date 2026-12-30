@@ -1,5 +1,6 @@
-//! 閒置計時用的時鐘。`Instant`（CLOCK_MONOTONIC）在系統休眠時不前進：筆電闔上睡一晚，
-//! agent 會以為只過了幾秒，金鑰與 token 仍然有效。CLOCK_BOOTTIME 包含休眠的時間。
+//! 閒置計時用的時鐘。`Instant`（Linux 上是 CLOCK_MONOTONIC，macOS 上是 CLOCK_UPTIME_RAW）在系統休眠時不前進：筆電闔上睡一晚，
+//! agent 會以為只過了幾秒，金鑰與 token 仍然有效。所以改用包含休眠時間的時鐘：
+//! Linux 是 CLOCK_BOOTTIME，macOS 是 CLOCK_MONOTONIC（休眠時照樣前進）。
 
 use std::time::Duration;
 
@@ -7,11 +8,16 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp(Duration);
 
+#[cfg(target_os = "linux")]
+const CLOCK_INCLUDING_SLEEP: libc::clockid_t = libc::CLOCK_BOOTTIME;
+#[cfg(target_os = "macos")]
+const CLOCK_INCLUDING_SLEEP: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
 fn boottime() -> Duration {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: 傳入有效的 timespec 指標。
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    assert_eq!(rc, 0, "CLOCK_BOOTTIME is unavailable");
+    let rc = unsafe { libc::clock_gettime(CLOCK_INCLUDING_SLEEP, &mut ts) };
+    assert_eq!(rc, 0, "a clock that counts suspend time is unavailable");
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 

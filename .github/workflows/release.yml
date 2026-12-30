@@ -39,6 +39,24 @@ jobs:
           name: osv-${{ matrix.arch }}
           path: dist/*
 
+  # macOS 還不支援：這裡只確認 osv 能在 macOS 上編譯（含測試程式碼），找出移植還卡在哪裡。
+  # 不打包、不上傳，也不在 publish 的 needs 裡，失敗不會擋下 Linux 版的發布。
+  osv-macos-check:
+    name: osv compiles on macOS (not released)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - name: Check (all targets)
+        working-directory: cli
+        run: cargo check --locked --all-targets -p osv
+      - name: Build
+        working-directory: cli
+        run: cargo build --locked --release -p osv
+
   plugin:
     name: osv-plugin (${{ matrix.arch }})
     runs-on: ubuntu-latest

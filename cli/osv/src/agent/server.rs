@@ -53,6 +53,8 @@ fn wait_readable(l: &UnixListener, timeout: Duration) {
     unsafe { libc::poll(&mut p, 1, timeout.as_millis() as libc::c_int) };
 }
 
+/// 連線另一端的有效 uid。Linux 用 `SO_PEERCRED`（glibc 沒有 `getpeereid`），macOS 用 `getpeereid`。
+#[cfg(target_os = "linux")]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -60,6 +62,14 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
         libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
     };
     (r == 0).then_some(cred.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    // SAFETY: fd 有效，uid 與 gid 是有效的輸出指標。
+    let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    (r == 0).then_some(uid)
 }
 
 /// 綁定 socket。若已有 agent 在執行則失敗；殘留的舊 socket 檔會被清掉。
